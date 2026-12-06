@@ -1,0 +1,6 @@
+/noTraceOnDisk
+/printDataValues:1
+/useProverEvaluate
+/k:1
+/cex:1
+/recursionBound:4
