@@ -271,6 +271,12 @@ namespace cba
             refinementVerifyOptions.SIBoolControlVC = true;
             refinementVerifyOptions.StratifiedInliningWithoutModels = true;
             refinementVerifyOptions.ModelViewFile = null;
+
+            foreach (var options in new[] { progVerifyOptions, pathVerifyOptions, refinementVerifyOptions })
+            {
+                options.PathSlicing = config.pathSlicing;
+                options.PathSlicingCheck = config.pathSlicingCheck;
+            }
         }
 
         public static void beginPathVerification(bool needPath)

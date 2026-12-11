@@ -103,6 +103,17 @@ namespace CoreLib
         // verification start time
         DateTime startTime;
 
+        // Path slicing (TraceSlicer), on with /pathSlicing
+        internal readonly TraceSlicer slicer;
+        internal readonly Dictionary<StratifiedVC, List<Block>> sliceTraceBlocks =
+            new Dictionary<StratifiedVC, List<Block>>();
+        // /pathSlicingCheck: when the slicer accepts a counterexample without inlining the calls it left
+        // open, the search goes on without slicing and is kept to that path, so its outcome says whether the
+        // path is an execution.
+        internal readonly bool sliceCheck;
+        internal bool sliceClaimed;
+        internal List<VCExpr> slicePin; // the blocks of the accepted path, to be asserted
+
         public HashSet<string> GetCallTree()
         {
             return CallTree;
@@ -128,6 +139,14 @@ namespace CoreLib
             implementations = new HashSet<string>(implName2StratifiedInliningInfo.Keys);
 
             forceInlineProcs = new HashSet<string>();
+
+            // The slicer reads the trace from the block variables and values from the model.
+            if (BoogieVerify.options.PathSlicing && BoogieUtil.BoogieOptions.SIBoolControlVC &&
+                BoogieUtil.BoogieOptions.UseProverEvaluate)
+            {
+                slicer = new TraceSlicer(this, program);
+                sliceCheck = BoogieVerify.options.PathSlicingCheck;
+            }
         }
 
         private void InstallCodeExprConverter()
@@ -259,8 +278,18 @@ namespace CoreLib
                 MacroSI.PRINT_DEBUG("    - check");
                 reporter.reportTrace = false;
                 reporter.callSitesToExpand = new List<StratifiedCallSite>();
+                reporter.sliceAccepted = false;
+                reporter.sliceOverQuery = true;
                 outcome = CheckVC(reporter);
+                reporter.sliceOverQuery = false;
                 Pop();
+                if (slicePin != null)
+                {
+                    // /pathSlicingCheck: the slicer has just accepted this path. From here on the search is
+                    // kept to it, so the outcome says whether it is an execution.
+                    foreach (var holds in slicePin) prover.Assert(holds, true);
+                    slicePin = null;
+                }
                 MacroSI.PRINT_DEBUG("    - checked: " + outcome);
                 if (outcome != Outcome.Errors)
                 {
@@ -273,6 +302,13 @@ namespace CoreLib
                     }
 
                     break; // done
+                }
+                if (reporter.sliceAccepted)
+                {
+                    // the counterexample depends on none of the open calls: it is a counterexample as it stands
+                    MacroSI.PRINT_DEBUG("    - counterexample needs no further inlining");
+                    outcome = Outcome.Errors;
+                    break;
                 }
                 if (reporter.callSitesToExpand.Count == 0)
                     return Outcome.Inconclusive;
@@ -323,6 +359,8 @@ namespace CoreLib
         {
             var impl = run.Implementation;
             startTime = DateTime.UtcNow;
+            sliceClaimed = false;
+            slicePin = null;
             await Task.CompletedTask;
 
             procsHitRecBound = new HashSet<string>();
@@ -356,6 +394,14 @@ namespace CoreLib
                 foreach (StratifiedCallSite scs in openCallSites)
                 {
                     if (HasExceededRecursionDepth(scs, BoogieUtil.RecursionBound)) continue;
+
+                    // With path slicing, a call that may be left open is not inlined up front; the search
+                    // inlines it if a counterexample depends on it.
+                    if (slicer != null && slicer.AlwaysReturns(scs.callSite.calleeName))
+                    {
+                        nextOpenCallSites.Add(scs);
+                        continue;
+                    }
 
                     var ss = Expand(scs);
                     if (ss != null) nextOpenCallSites.UnionWith(ss.CallSites);
@@ -420,6 +466,31 @@ namespace CoreLib
 
             if (StratifiedInliningVerbose > 1)
                 stats.print();
+
+            if (sliceClaimed)
+            {
+                // /pathSlicingCheck
+                if (outcome == Outcome.Correct)
+                    throw new InternalError("Path slicing accepted a counterexample that is not an execution");
+                Console.WriteLine("Path slicing check: {0}",
+                    outcome == Outcome.Errors ? "passed" : "undetermined (" + outcome + ")");
+            }
+
+            if (slicer != null && slicer.Runs > 0 && StratifiedInliningVerbose > 0)
+            {
+                Console.WriteLine(
+                    "Path slicing: {0} counterexamples, {1} of {2} open calls left open, {3} accepted without inlining, {4:F1} s",
+                    slicer.Runs, slicer.OpenDropped, slicer.OpenSeen, slicer.Confirmed, slicer.Time.Elapsed.TotalSeconds);
+                if (StratifiedInliningVerbose > 1)
+                {
+                    Console.WriteLine("Path slicing: left open: {0}", string.Join(", ",
+                        slicer.DroppedByCallee.OrderByDescending(kv => kv.Value).Take(8).Select(kv => kv.Key + " x" + kv.Value)));
+                    Console.WriteLine("Path slicing: {0} model values read ({1} not available), gave up {2} times",
+                        slicer.ModelQueries, slicer.ModelFailures, slicer.GaveUp);
+                    foreach (var kv in slicer.GaveUpWhy.OrderByDescending(kv => kv.Value).Take(5))
+                        Console.WriteLine("Path slicing: gave up x{0}: {1}", kv.Value, kv.Key);
+                }
+            }
 
             #region Stash call tree
             if (cba.Util.BoogieVerify.options.CallTree != null)
@@ -724,6 +795,11 @@ namespace CoreLib
         public bool reportTrace;
         public bool reportTraceIfNothingToExpand;
 
+        // sliceOverQuery is set for the over-approximation query; sliceAccepted says that its counterexample
+        // depends on none of the open calls
+        public bool sliceOverQuery;
+        public bool sliceAccepted;
+
         public List<StratifiedCallSite> callSitesToExpand;
         List<Tuple<int, int>> orderedStateIds;
 
@@ -776,8 +852,40 @@ namespace CoreLib
             var start = DateTime.Now;
             List<Absy> absyList = GetAbsyTrace(mainVC, labels);
             orderedStateIds = new List<Tuple<int, int>>();
+            sliceAccepted = false;
+            if (si.slicer != null) si.sliceTraceBlocks.Clear();
 
             var cex = NewTrace(mainVC, absyList, model);
+
+            // Over-approximation query with path slicing: keep only the open calls the counterexample depends
+            // on. If there is none, the counterexample stands as it is.
+            if (si.slicer != null && !si.sliceClaimed && sliceOverQuery && cex != null && callSitesToExpand != null &&
+                callSitesToExpand.Count > 0)
+            {
+                var allOpen = callSitesToExpand;
+                callSitesToExpand = si.slicer.Slice(mainVC, si.sliceTraceBlocks, callSitesToExpand);
+                if (callSitesToExpand.Count == 0 && si.sliceCheck)
+                {
+                    si.sliceClaimed = true;
+                    var pin = new List<VCExpr>();
+                    foreach (var kv in si.sliceTraceBlocks)
+                    foreach (var b in kv.Value)
+                    {
+                        if (kv.Key.blockToControlVar != null && kv.Key.blockToControlVar.TryGetValue(b, out var holds))
+                            pin.Add(holds);
+                    }
+                    si.slicePin = pin;
+                    callSitesToExpand = allOpen;
+                }
+                else if (callSitesToExpand.Count == 0)
+                {
+                    sliceAccepted = true;
+                    callback.OnCounterexample(cex, null);
+                    ttime += (DateTime.Now - start);
+                    return;
+                }
+            }
+            if (si.slicer != null) si.sliceTraceBlocks.Clear();
             //cex.PrintModel();
 
             if (StratifiedInlining.StratifiedInliningVerbose > 2)
@@ -865,6 +973,13 @@ namespace CoreLib
                                 callSitesToExpand = new List<StratifiedCallSite>();
 
                             callSitesToExpand.Add(scs);
+                            if (si.slicer != null)
+                            {
+                                // a call without a callee trace, so that the calls of the block stay in step
+                                // when the trace is mapped back to the program
+                                calleeCounterexamples[new TraceLocation(trace.Count - 1, scs.callSite.numInstr)] =
+                                    new CalleeCounterexampleInfo(null, new List<object>());
+                            }
                         }
                         else
                         {
@@ -930,6 +1045,8 @@ namespace CoreLib
                     }
                 }
             }
+
+            if (si.slicer != null) si.sliceTraceBlocks[svc] = trace;
 
             Block lastBlock = (Block)absyList[absyList.Count - 2];
             Counterexample newCounterexample = VC.VerificationConditionGenerator.AssertCmdToCounterexample(BoogieUtil.BoogieOptions, assertCmd, lastBlock.TransferCmd, trace, null, model, svc.info.mvInfo, si.prover.Context, null);
