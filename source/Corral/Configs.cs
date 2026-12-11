@@ -20,6 +20,7 @@ namespace cba
             Console.WriteLine(" /main:str          \t Sets main procedure name");
             Console.WriteLine(" /recursionBound:int\t Set recursion depth bound");
             Console.WriteLine(" /trackAllVars      \t Track all shared variables.");
+            Console.WriteLine(" /track:str         \t Track shared variable str from the start. Can be repeated.");
             Console.WriteLine(" /useArrayTheory    \t Use native array theory for z3.");
             Console.WriteLine(" /useProverEvaluate \t Use prover evaluate mode.");
             Console.WriteLine(" /timeLimit:n       \t Set Z3 timeout to n sec (default 500)");
@@ -39,6 +40,7 @@ namespace cba
         public string mainProcName { get; set; }
 
         public bool trackAllVars { get; private set; }
+        public HashSet<string> trackedVars { get; private set; }
 
         public int recursionBound { get; private set; }
 
@@ -129,6 +131,7 @@ namespace cba
             contextBound = 2;
             mainProcName = null;
             trackAllVars = false;
+            trackedVars = new HashSet<string>();
 
             genCTrace = null;
             noTraceOnDisk = false;
@@ -167,6 +170,10 @@ namespace cba
             else if (flag == "/trackAllVars")
             {
                 trackAllVars = true;
+            }
+            else if (flag.StartsWith("/track:"))
+            {
+                trackedVars.Add(flag.Substring("/track:".Length));
             }
             else if (flag.StartsWith("/recursionBound:"))
             {

@@ -123,6 +123,7 @@ Run `corral` with no arguments for the same list.
 | `/main:str` | Entry procedure name |
 | `/recursionBound:n` | Recursion depth bound (default 1) |
 | `/trackAllVars` | Track all shared variables |
+| `/track:str` | Track shared variable `str` from the start; can be repeated |
 | `/useArrayTheory` | Use *extensional* arrays — see the note below |
 | `/useProverEvaluate` | Use prover evaluate mode |
 | `/timeLimit:n` | Z3 timeout in seconds |

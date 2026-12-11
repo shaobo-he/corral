@@ -60,3 +60,5 @@ lambda\loop.bpl b
 lambda\loop_ok.bpl c
 lambda\expr.bpl b
 lambda\expr_ok.bpl c
+track\ok.bpl c
+track\bug.bpl b

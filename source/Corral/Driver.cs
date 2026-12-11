@@ -830,7 +830,8 @@ namespace cba
                 foreach (var x in globalVars)
                 {
                     var s = x.Name;
-                    if (!LanguageSemantics.isShared(s))
+                    // variables that are not shared, and the ones named with /track:
+                    if (!LanguageSemantics.isShared(s) || config.trackedVars.Contains(s))
                     {
                         vs.Add(s);
                     }
