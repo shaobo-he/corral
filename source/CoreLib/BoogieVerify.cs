@@ -787,6 +787,10 @@ namespace cba.Util
         public bool SIBoolControlVC;
         public string ModelViewFile;
 
+        // Path slicing in stratified inlining (see TraceSlicer), and its check
+        public bool PathSlicing;
+        public bool PathSlicingCheck;
+
         // Extended API
         public Dictionary<string, int> extraRecBound;
 
@@ -815,6 +819,8 @@ namespace cba.Util
             ret.UseProverEvaluate = UseProverEvaluate;
             ret.SIBoolControlVC = SIBoolControlVC;
             ret.ModelViewFile = ModelViewFile;
+            ret.PathSlicing = PathSlicing;
+            ret.PathSlicingCheck = PathSlicingCheck;
             ret.extraRecBound = new Dictionary<string, int>(extraRecBound);
 
             return ret;

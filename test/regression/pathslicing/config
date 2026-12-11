@@ -1,0 +1,5 @@
+/noTraceOnDisk
+/useProverEvaluate
+/cex:1
+/recursionBound:5
+/pathSlicing
