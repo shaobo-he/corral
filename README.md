@@ -114,6 +114,7 @@ Run `corral` with no arguments for the same list.
 | `/track:str` | Track shared variable `str` from the start; can be repeated |
 | `/pathSlicing` | Inline a call only when the counterexample depends on what it returns — see the note below |
 | `/pathSlicingCheck` | `/pathSlicing`, and check each counterexample it accepts (for testing) |
+| `/outlineDivMod` | Move each assignment that uses `div` or `mod` into a procedure of its own |
 | `/useArrayTheory` | Use *extensional* arrays — see the note below |
 | `/noArrayExtensionality` | Never use extensional arrays, even when the input compares maps — see the note below |
 | `/useProverEvaluate` | Use prover evaluate mode |
@@ -154,14 +155,15 @@ counterexample and works out which of those calls it depends on: the ones whose
 results reach a branch condition or the address of a memory write on the path, and
 the ones that may not return. Only those are inlined. If there is none, the
 counterexample is reported as it is. The other calls are left as calls, also in the
-reported trace. `/pathSlicingCheck` is for testing `/pathSlicing`: when a
-counterexample is accepted with calls left out, the search goes on without slicing,
-kept to that path, and Corral fails with an internal error if the path turns out not
-to be an execution.
+reported trace. `/outlineDivMod` turns `x := e` into a call when `e` uses `div` or
+`mod`, so that these expressions get the same treatment. `/pathSlicingCheck` is for
+testing `/pathSlicing`: when a counterexample is accepted with calls left out, the
+search goes on without slicing, kept to that path, and Corral fails with an internal
+error if the path turns out not to be an execution.
 
 ## Regressions
 
-The tests live in `test/regression` (77 cases listed in `Files`; each line is a
+The tests live in `test/regression` (80 cases listed in `Files`; each line is a
 `.bpl` path plus the expected outcome, `b` for buggy or `c` for correct). Run
 them all with:
 

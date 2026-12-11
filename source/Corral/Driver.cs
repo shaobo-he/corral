@@ -290,6 +290,8 @@ namespace cba
                             PrintConcurrentProgramPath.print(inputProg, cexTrace, traceName);
 
                         var init = BoogieUtil.ReadAndOnlyResolve(config.inputFile);
+                        // the trace is over the program with these calls in it
+                        if (config.outlineDivMod) CoreLib.OutlineArithmetic.Run(init);
                         try
                         {
                             // Re-prints the same trace against the *source* program. Monomorphization
@@ -402,6 +404,13 @@ namespace cba
             }
 
             #endregion
+
+            if (config.outlineDivMod)
+            {
+                var outlined = CoreLib.OutlineArithmetic.Run(init);
+                if (config.verboseMode > 0)
+                    Console.WriteLine("Outlined {0} assignments that use div or mod", outlined);
+            }
 
             // force inline
             foreach (var impl in init.TopLevelDeclarations.OfType<Implementation>())

@@ -23,6 +23,7 @@ namespace cba
             Console.WriteLine(" /track:str         \t Track shared variable str from the start. Can be repeated.");
             Console.WriteLine(" /pathSlicing       \t Inline a call only when the counterexample depends on what it returns.");
             Console.WriteLine(" /pathSlicingCheck  \t With /pathSlicing: check each counterexample it accepts (for testing).");
+            Console.WriteLine(" /outlineDivMod     \t Move each assignment that uses div or mod into a procedure of its own.");
             Console.WriteLine(" /useArrayTheory    \t Force Z3 array extensionality on (auto-enabled when the input compares maps).");
             Console.WriteLine(" /noArrayExtensionality\t Keep Z3 array extensionality off, even when the input compares maps.");
             Console.WriteLine(" /useProverEvaluate \t Use prover evaluate mode.");
@@ -48,6 +49,7 @@ namespace cba
 
         public bool pathSlicing { get; private set; }
         public bool pathSlicingCheck { get; private set; }
+        public bool outlineDivMod { get; private set; }
 
         public int recursionBound { get; private set; }
 
@@ -143,6 +145,7 @@ namespace cba
             trackedVars = new HashSet<string>();
             pathSlicing = false;
             pathSlicingCheck = false;
+            outlineDivMod = false;
 
             genCTrace = null;
             noTraceOnDisk = false;
@@ -195,6 +198,10 @@ namespace cba
             {
                 pathSlicing = true;
                 pathSlicingCheck = true;
+            }
+            else if (flag == "/outlineDivMod")
+            {
+                outlineDivMod = true;
             }
             else if (flag.StartsWith("/recursionBound:"))
             {
