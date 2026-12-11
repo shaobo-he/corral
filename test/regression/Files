@@ -44,3 +44,5 @@ dupmodifies\entrydup.bpl b
 dupmodifies\stubdup.bpl b
 extensionality-auto\mapeq.bpl c
 extensionality-off\mapeq.bpl b
+track\ok.bpl c
+track\bug.bpl b

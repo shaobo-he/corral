@@ -1,0 +1,4 @@
+/main:main
+/noTraceOnDisk
+/track:g
+/track:nosuchvar
