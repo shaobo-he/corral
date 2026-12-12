@@ -433,6 +433,27 @@ namespace cba
                 output.AddTopLevelDeclaration(decl);
             }
 
+            // With path slicing a trace can have a call to a procedure with a body and no trace of the
+            // callee: the slicer left the call open. Such a procedure keeps its body in the path program, and
+            // so does whatever the body calls, so that the call means the same there.
+            if (BoogieVerify.options.PathSlicing)
+            {
+                var bodiesToKeep = new Stack<string>(calledProcsNoImpl.Where(n => nameToImpl.ContainsKey(n)));
+                var keptBodies = new HashSet<string>();
+                while (bodiesToKeep.Count > 0)
+                {
+                    var name = bodiesToKeep.Pop();
+                    if (!keptBodies.Add(name)) continue;
+                    var body = (new FixedDuplicator(true)).VisitImplementation(nameToImpl[name]);
+                    output.AddTopLevelDeclaration(body);
+                    foreach (var callee in body.Blocks.SelectMany(b => b.Cmds).OfType<CallCmd>().Select(c => c.callee))
+                    {
+                        if (nameToImpl.ContainsKey(callee)) bodiesToKeep.Push(callee);
+                        calledProcsNoImpl.Add(callee);
+                    }
+                }
+            }
+
             // Add procedure declarations (ones without an implementation), as required
             calledProcsNoImpl.UnionWith(
                 ProcsCalledVisitor.GetProceduresCalled(output).Intersection(procsWithoutImpl));
