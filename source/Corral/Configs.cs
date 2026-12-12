@@ -21,6 +21,9 @@ namespace cba
             Console.WriteLine(" /recursionBound:int\t Set recursion depth bound");
             Console.WriteLine(" /trackAllVars      \t Track all shared variables.");
             Console.WriteLine(" /track:str         \t Track shared variable str from the start. Can be repeated.");
+            Console.WriteLine(" /pathSlicing       \t Inline a call only when the counterexample depends on what it returns.");
+            Console.WriteLine(" /pathSlicingCheck  \t With /pathSlicing: check each counterexample it accepts (for testing).");
+            Console.WriteLine(" /outlineDivMod     \t Move each assignment that uses div or mod into a procedure of its own.");
             Console.WriteLine(" /useArrayTheory    \t Use native array theory for z3.");
             Console.WriteLine(" /useProverEvaluate \t Use prover evaluate mode.");
             Console.WriteLine(" /timeLimit:n       \t Set Z3 timeout to n sec (default 500)");
@@ -41,6 +44,10 @@ namespace cba
 
         public bool trackAllVars { get; private set; }
         public HashSet<string> trackedVars { get; private set; }
+
+        public bool pathSlicing { get; private set; }
+        public bool pathSlicingCheck { get; private set; }
+        public bool outlineDivMod { get; private set; }
 
         public int recursionBound { get; private set; }
 
@@ -132,6 +139,9 @@ namespace cba
             mainProcName = null;
             trackAllVars = false;
             trackedVars = new HashSet<string>();
+            pathSlicing = false;
+            pathSlicingCheck = false;
+            outlineDivMod = false;
 
             genCTrace = null;
             noTraceOnDisk = false;
@@ -174,6 +184,19 @@ namespace cba
             else if (flag.StartsWith("/track:"))
             {
                 trackedVars.Add(flag.Substring("/track:".Length));
+            }
+            else if (flag == "/pathSlicing")
+            {
+                pathSlicing = true;
+            }
+            else if (flag == "/pathSlicingCheck")
+            {
+                pathSlicing = true;
+                pathSlicingCheck = true;
+            }
+            else if (flag == "/outlineDivMod")
+            {
+                outlineDivMod = true;
             }
             else if (flag.StartsWith("/recursionBound:"))
             {
