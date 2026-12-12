@@ -666,23 +666,36 @@ namespace CoreLib
             HashSet<StratifiedCallSite> openCallSites = new HashSet<StratifiedCallSite>(svc.CallSites);
             prover.Assert(svc.vcexpr, true);
 
-            HashSet<StratifiedCallSite> nextOpenCallSites;
-            while (openCallSites.Count != 0)
-            {
-                nextOpenCallSites = new HashSet<StratifiedCallSite>();
-                foreach (StratifiedCallSite scs in openCallSites)
+            // With path slicing the program can have calls that were left open on the counterexample; their
+            // callees have bodies. Such a call stays open here at first: an open call may do anything its
+            // callee can, so a set of variables that rules the path out with the call open also rules it
+            // out with the callee's body, and the formulas are much smaller.
+            var leftOpen = new HashSet<StratifiedCallSite>();
+            var inlineAll = new Action<HashSet<StratifiedCallSite>, bool>((sites, leaveOpen) =>
                 {
-                    svc = getSVC(scs.callSite.calleeName);
-                    foreach (var newCallSite in svc.CallSites)
+                    while (sites.Count != 0)
                     {
-                        nextOpenCallSites.Add(newCallSite);
+                        var nextOpenCallSites = new HashSet<StratifiedCallSite>();
+                        foreach (StratifiedCallSite scs in sites)
+                        {
+                            if (leaveOpen && slicer != null && slicer.AlwaysReturns(scs.callSite.calleeName))
+                            {
+                                leftOpen.Add(scs);
+                                continue;
+                            }
+                            var callee = getSVC(scs.callSite.calleeName);
+                            foreach (var newCallSite in callee.CallSites)
+                            {
+                                nextOpenCallSites.Add(newCallSite);
+                            }
+                            var toassert = scs.Attach(callee);
+                            toassert = prover.VCExprGen.Implies(scs.callSiteExpr, toassert);
+                            prover.Assert(toassert, true);
+                        }
+                        sites = nextOpenCallSites;
                     }
-                    var toassert = scs.Attach(svc);
-                    toassert = prover.VCExprGen.Implies(scs.callSiteExpr, toassert);
-                    prover.Assert(toassert, true);
-                }
-                openCallSites = nextOpenCallSites;
-            }
+                });
+            inlineAll(openCallSites, true);
 
             // Find all the boolean constants
             var allConsts = new HashSet<VCExprVar>();
@@ -693,6 +706,17 @@ namespace CoreLib
                 if (!allBoolVars.Contains(constant.Name)) continue;
                 var v = prover.Context.BoogieExprTranslator.LookupVariable(constant);
                 allConsts.Add(v);
+            }
+
+            // If the path is not ruled out with those calls open, even with every variable tracked, their
+            // callees are needed after all.
+            if (leftOpen.Count > 0)
+            {
+                var enough = refinementLoopCheckPath(new EmptyErrorReporter(), allConsts, allConsts);
+                if (StratifiedInliningVerbose > 0)
+                    Console.WriteLine("Path slicing: refinement with {0} calls open: {1}", leftOpen.Count,
+                        enough ? "enough" : "not enough, inlining them");
+                if (!enough) inlineAll(new HashSet<StratifiedCallSite>(leftOpen), false);
             }
 
             // Now, lets start the algo
