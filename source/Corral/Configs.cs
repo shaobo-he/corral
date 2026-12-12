@@ -23,7 +23,7 @@ namespace cba
             Console.WriteLine(" /track:str         \t Track shared variable str from the start. Can be repeated.");
             Console.WriteLine(" /pathSlicing       \t Inline a call only when the counterexample depends on what it returns.");
             Console.WriteLine(" /pathSlicingCheck  \t With /pathSlicing: check each counterexample it accepts (for testing).");
-            Console.WriteLine(" /outlineDivMod     \t Move each assignment that uses div or mod into a procedure of its own.");
+            Console.WriteLine(" /outlineDivMod     \t Move the assignments that use div or mod into procedures.");
             Console.WriteLine(" /useArrayTheory    \t Use native array theory for z3.");
             Console.WriteLine(" /useProverEvaluate \t Use prover evaluate mode.");
             Console.WriteLine(" /timeLimit:n       \t Set Z3 timeout to n sec (default 500)");
