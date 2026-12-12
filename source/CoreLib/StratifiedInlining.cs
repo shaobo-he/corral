@@ -258,6 +258,41 @@ namespace CoreLib
                 MacroSI.PRINT_DEBUG("    - checked: " + outcome);
                 if (outcome != Outcome.Correct) break;
 
+                // With path slicing, a second underapproximate query in which the calls that may be left
+                // out stay open. The query above blocks them, so one such call on a path keeps it from
+                // ever finding that path. The counterexample of this query is sliced: if it depends on none
+                // of the open calls it is reported, and if it does, those calls are inlined and the search
+                // goes round again.
+                if (slicer != null && !sliceClaimed &&
+                    openCallSites.Any(cs => slicer.AlwaysReturns(cs.callSite.calleeName)))
+                {
+                    Push();
+                    foreach (StratifiedCallSite cs in openCallSites)
+                    {
+                        if (slicer.AlwaysReturns(cs.callSite.calleeName) && !HasExceededRecursionDepth(cs, recBound))
+                            continue;
+                        prover.Assert(cs.callSiteExpr, false);
+                    }
+
+                    MacroSI.PRINT_DEBUG("    - check, with the calls that may be left out open");
+                    reporter.reportTrace = false;
+                    reporter.callSitesToExpand = new List<StratifiedCallSite>();
+                    reporter.sliceAccepted = false;
+                    reporter.sliceUnderQuery = true;
+                    outcome = CheckVC(reporter);
+                    reporter.sliceUnderQuery = false;
+                    Pop();
+                    AssertSlicePin();
+                    MacroSI.PRINT_DEBUG("    - checked: " + outcome);
+                    if (outcome == Outcome.Errors && !reporter.sliceAccepted && reporter.callSitesToExpand.Count > 0)
+                    {
+                        ExpandAll(reporter.callSitesToExpand, openCallSites);
+                        ForceInline(openCallSites, recBound);
+                        continue;
+                    }
+                    if (outcome != Outcome.Correct) break;
+                }
+
                 MacroSI.PRINT_DEBUG("  - overapprox");
                 // overapproximate query
                 Push();
@@ -283,13 +318,7 @@ namespace CoreLib
                 outcome = CheckVC(reporter);
                 reporter.sliceOverQuery = false;
                 Pop();
-                if (slicePin != null)
-                {
-                    // /pathSlicingCheck: the slicer has just accepted this path. From here on the search is
-                    // kept to it, so the outcome says whether it is an execution.
-                    foreach (var holds in slicePin) prover.Assert(holds, true);
-                    slicePin = null;
-                }
+                AssertSlicePin();
                 MacroSI.PRINT_DEBUG("    - checked: " + outcome);
                 if (outcome != Outcome.Errors)
                 {
@@ -313,20 +342,33 @@ namespace CoreLib
                 if (reporter.callSitesToExpand.Count == 0)
                     return Outcome.Inconclusive;
 
-                var toExpand = reporter.callSitesToExpand;
-                foreach (var scs in toExpand)
-                {
-                    openCallSites.Remove(scs);
-                    var svc = Expand(scs);
-                    if (svc != null)
-                    {
-                        openCallSites.UnionWith(svc.CallSites);
-                    }
-                }
+                ExpandAll(reporter.callSitesToExpand, openCallSites);
 
                 ForceInline(openCallSites, recBound);
             }
             return outcome;
+        }
+
+        void ExpandAll(List<StratifiedCallSite> toExpand, HashSet<StratifiedCallSite> openCallSites)
+        {
+            foreach (var scs in toExpand)
+            {
+                openCallSites.Remove(scs);
+                var svc = Expand(scs);
+                if (svc != null)
+                {
+                    openCallSites.UnionWith(svc.CallSites);
+                }
+            }
+        }
+
+        // /pathSlicingCheck: the slicer has just accepted a path. From here on the search is kept to it, so
+        // the outcome says whether it is an execution.
+        void AssertSlicePin()
+        {
+            if (slicePin == null) return;
+            foreach (var holds in slicePin) prover.Assert(holds, true);
+            slicePin = null;
         }
 
         void ForceInline(HashSet<StratifiedCallSite> openCallSites, int recBound)
@@ -795,9 +837,10 @@ namespace CoreLib
         public bool reportTrace;
         public bool reportTraceIfNothingToExpand;
 
-        // sliceOverQuery is set for the over-approximation query; sliceAccepted says that its counterexample
-        // depends on none of the open calls
+        // sliceOverQuery and sliceUnderQuery are set for the query of that kind when its counterexample is to
+        // be sliced; sliceAccepted says that the counterexample depends on none of the open calls
         public bool sliceOverQuery;
+        public bool sliceUnderQuery;
         public bool sliceAccepted;
 
         public List<StratifiedCallSite> callSitesToExpand;
@@ -857,10 +900,19 @@ namespace CoreLib
 
             var cex = NewTrace(mainVC, absyList, model);
 
-            // Over-approximation query with path slicing: keep only the open calls the counterexample depends
-            // on. If there is none, the counterexample stands as it is.
-            if (si.slicer != null && !si.sliceClaimed && sliceOverQuery && cex != null && callSitesToExpand != null &&
-                callSitesToExpand.Count > 0)
+            // Path slicing: keep only the open calls the counterexample depends on. If there is none, the
+            // counterexample stands as it is.
+            var slicing = si.slicer != null && !si.sliceClaimed && (sliceOverQuery || sliceUnderQuery) && cex != null &&
+                          callSitesToExpand != null;
+            if (slicing && sliceUnderQuery && callSitesToExpand.Count == 0)
+            {
+                // no open call on the path
+                sliceAccepted = true;
+                callback.OnCounterexample(cex, null);
+                ttime += (DateTime.Now - start);
+                return;
+            }
+            if (slicing && callSitesToExpand.Count > 0)
             {
                 var allOpen = callSitesToExpand;
                 callSitesToExpand = si.slicer.Slice(mainVC, si.sliceTraceBlocks, callSitesToExpand);
