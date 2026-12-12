@@ -76,5 +76,9 @@ pathslicing\requires_ok.bpl c
 pathslicing\store_ok.bpl c
 pathslicing\unused_bug.bpl b
 outlinedivmod\bug.bpl b
+outlinedivmod\constant_ok.bpl c
+outlinedivmod\names_ok.bpl c
 outlinedivmod\ok.bpl c
+outlinedivmod\shared_bug.bpl b
+outlinedivmod\shared_ok.bpl c
 outlinedivmod\unused_bug.bpl b

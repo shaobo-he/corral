@@ -291,7 +291,7 @@ namespace cba
 
                         var init = BoogieUtil.ReadAndOnlyResolve(config.inputFile);
                         // the trace is over the program with these calls in it
-                        if (config.outlineDivMod) CoreLib.OutlineArithmetic.Run(init);
+                        if (config.outlineDivMod) CoreLib.OutlineArithmetic.Run(init, out _);
                         try
                         {
                             // Re-prints the same trace against the *source* program. Monomorphization
@@ -407,9 +407,9 @@ namespace cba
 
             if (config.outlineDivMod)
             {
-                var outlined = CoreLib.OutlineArithmetic.Run(init);
+                var outlined = CoreLib.OutlineArithmetic.Run(init, out var procedures);
                 if (config.verboseMode > 0)
-                    Console.WriteLine("Outlined {0} assignments that use div or mod", outlined);
+                    Console.WriteLine("Outlined {0} assignments that use div or mod into {1} procedures", outlined, procedures);
             }
 
             // force inline

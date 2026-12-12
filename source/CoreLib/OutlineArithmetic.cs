@@ -6,7 +6,7 @@ using Microsoft.Boogie;
 namespace CoreLib
 {
     // /outlineDivMod. Moves every assignment whose right-hand side uses integer division or modulo into a
-    // procedure of its own:
+    // procedure:
     //
     //     x := e;      becomes      call x := $outlined.k(v1, ..., vn);
     //
@@ -14,12 +14,18 @@ namespace CoreLib
     // The program means the same. Stratified inlining then treats the expression like any other callee: it
     // is put into the query only when it is inlined, and with /pathSlicing that is only when a
     // counterexample depends on its value.
+    //
+    // Assignments whose right-hand sides differ only in the names of v1..vn share one procedure, so the
+    // program gains a procedure per kind of expression and not per assignment. A right-hand side that
+    // mentions no variable is left where it is: it is a constant.
     public static class OutlineArithmetic
     {
-        public static int Run(Program program)
+        // Returns the number of assignments moved; `procedures` is the number of procedures added.
+        public static int Run(Program program, out int procedures)
         {
             var costly = CostlyFunctions(program);
             var added = new List<Declaration>();
+            var shared = new Dictionary<string, Procedure>();
             int count = 0;
 
             foreach (var impl in program.Implementations.ToList())
@@ -35,49 +41,66 @@ namespace CoreLib
                         var rhs = assign.Rhss[0];
                         var scan = new Scan(costly);
                         scan.VisitExpr(rhs);
-                        if (!scan.Costly || scan.Binder) continue;
+                        if (!scan.Costly || scan.Binder || scan.Vars.Count == 0) continue;
 
                         var actuals = scan.Vars.Where(v => !(v is GlobalVariable) && !(v is Constant)).Distinct().ToList();
-                        var formals = new List<Variable>();
+
+                        // The procedure's parameters are a0, a1, ... and its result is r; its body reads the
+                        // globals of e under their own names. Leave the assignment alone if the names clash.
+                        var globals = new HashSet<string>(scan.Vars.Where(v => v is GlobalVariable || v is Constant).Select(v => v.Name));
+                        if (globals.Contains("r") || Enumerable.Range(0, actuals.Count).Any(k => globals.Contains("a" + k)))
+                            continue;
+
+                        var implFormals = new List<Variable>();
+                        var implSubst = new Dictionary<Variable, Expr>();
                         for (int k = 0; k < actuals.Count; k++)
                         {
-                            formals.Add(new Formal(Token.NoToken,
+                            implFormals.Add(new Formal(Token.NoToken,
                                 new TypedIdent(Token.NoToken, "a" + k, actuals[k].TypedIdent.Type), true));
+                            implSubst[actuals[k]] = Expr.Ident(implFormals[k]);
+                        }
+                        var value = Substituter.Apply(Substituter.SubstitutionFromDictionary(implSubst), rhs);
+
+                        // the expression over a0, a1, ..., with their types and the type of the result
+                        var kind = string.Join(",", implFormals.Select(f => f.TypedIdent.Type.ToString())) + "->" +
+                                   target.TypedIdent.Type + ":" + value;
+                        if (!shared.TryGetValue(kind, out var proc))
+                        {
+                            var name = "$outlined." + shared.Count;
+                            Formal Result() => new Formal(Token.NoToken,
+                                new TypedIdent(Token.NoToken, "r", target.TypedIdent.Type), false);
+                            var formals = implFormals.Select(f => (Variable)new Formal(Token.NoToken,
+                                new TypedIdent(Token.NoToken, f.Name, f.TypedIdent.Type), true)).ToList();
+                            proc = new Procedure(Token.NoToken, name, new List<TypeVariable>(), formals,
+                                new List<Variable> { Result() }, false, new List<Requires>(), new List<Requires>(),
+                                new List<Ensures>(), new List<MeasureCmd>(), new List<IdentifierExpr>());
+
+                            var implResult = Result();
+                            var body = new Block(Token.NoToken, "start", new List<Cmd>
+                            {
+                                new AssignCmd(Token.NoToken,
+                                    new List<AssignLhs> { new SimpleAssignLhs(Token.NoToken, Expr.Ident(implResult)) },
+                                    new List<Expr> { value })
+                            }, new ReturnCmd(Token.NoToken));
+                            var outlined = new Implementation(Token.NoToken, name, new List<TypeVariable>(), implFormals,
+                                new List<Variable> { implResult }, new List<Variable>(), new List<Block> { body });
+                            outlined.Proc = proc;
+                            added.Add(proc);
+                            added.Add(outlined);
+                            shared[kind] = proc;
                         }
 
-                        var name = "$outlined." + count++;
-                        Formal Result() => new Formal(Token.NoToken,
-                            new TypedIdent(Token.NoToken, "r", target.TypedIdent.Type), false);
-                        var proc = new Procedure(Token.NoToken, name, new List<TypeVariable>(), formals,
-                            new List<Variable> { Result() }, false, new List<Requires>(), new List<Requires>(),
-                            new List<Ensures>(), new List<MeasureCmd>(), new List<IdentifierExpr>());
-
-                        var implFormals = formals.Select(f => (Variable)new Formal(Token.NoToken,
-                            new TypedIdent(Token.NoToken, f.Name, f.TypedIdent.Type), true)).ToList();
-                        var implSubst = new Dictionary<Variable, Expr>();
-                        for (int k = 0; k < actuals.Count; k++) implSubst[actuals[k]] = Expr.Ident(implFormals[k]);
-                        var implResult = Result();
-                        var body = new Block(Token.NoToken, "start", new List<Cmd>
-                        {
-                            new AssignCmd(Token.NoToken,
-                                new List<AssignLhs> { new SimpleAssignLhs(Token.NoToken, Expr.Ident(implResult)) },
-                                new List<Expr> { Substituter.Apply(Substituter.SubstitutionFromDictionary(implSubst), rhs) })
-                        }, new ReturnCmd(Token.NoToken));
-                        var outlined = new Implementation(Token.NoToken, name, new List<TypeVariable>(), implFormals,
-                            new List<Variable> { implResult }, new List<Variable>(), new List<Block> { body });
-                        outlined.Proc = proc;
-                        added.Add(proc);
-                        added.Add(outlined);
-
-                        var call = new CallCmd(assign.tok, name, actuals.Select(v => (Expr)Expr.Ident(v)).ToList(),
+                        var call = new CallCmd(assign.tok, proc.Name, actuals.Select(v => (Expr)Expr.Ident(v)).ToList(),
                             new List<IdentifierExpr> { Expr.Ident(target) });
                         call.Proc = proc;
                         block.Cmds[i] = call;
+                        count++;
                     }
                 }
             }
 
             program.AddTopLevelDeclarations(added);
+            procedures = shared.Count;
             return count;
         }
 
