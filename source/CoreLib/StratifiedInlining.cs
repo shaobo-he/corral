@@ -631,36 +631,37 @@ namespace CoreLib
             HashSet<StratifiedCallSite> openCallSites = new HashSet<StratifiedCallSite>(svc.CallSites);
             prover.Assert(svc.vcexpr, true);
 
-            // With path slicing the program can have calls that were left open on the counterexample; their
-            // callees have bodies. Such a call stays open here at first: an open call may do anything its
-            // callee can, so a set of variables that rules the path out with the call open also rules it
-            // out with the callee's body, and the formulas are much smaller.
-            var leftOpen = new HashSet<StratifiedCallSite>();
-            var inlineAll = new Action<HashSet<StratifiedCallSite>, bool>((sites, leaveOpen) =>
+            if (slicer == null)
+            {
+                // Now, inline everything
+                while (openCallSites.Count != 0)
                 {
-                    while (sites.Count != 0)
+                    var nextOpenCallSites = new HashSet<StratifiedCallSite>();
+                    foreach (StratifiedCallSite scs in openCallSites)
                     {
-                        var nextOpenCallSites = new HashSet<StratifiedCallSite>();
-                        foreach (StratifiedCallSite scs in sites)
+                        var callee = getSVC(scs.callSite.calleeName);
+                        foreach (var newCallSite in callee.CallSites)
                         {
-                            if (leaveOpen && slicer != null && slicer.AlwaysReturns(scs.callSite.calleeName))
-                            {
-                                leftOpen.Add(scs);
-                                continue;
-                            }
-                            var callee = getSVC(scs.callSite.calleeName);
-                            foreach (var newCallSite in callee.CallSites)
-                            {
-                                nextOpenCallSites.Add(newCallSite);
-                            }
-                            var toassert = scs.Attach(callee);
-                            toassert = prover.VCExprGen.Implies(scs.callSiteExpr, toassert);
-                            prover.Assert(toassert, true);
+                            nextOpenCallSites.Add(newCallSite);
                         }
-                        sites = nextOpenCallSites;
+                        var toassert = scs.Attach(callee);
+                        toassert = prover.VCExprGen.Implies(scs.callSiteExpr, toassert);
+                        prover.Assert(toassert, true);
                     }
-                });
-            inlineAll(openCallSites, true);
+                    openCallSites = nextOpenCallSites;
+                }
+            }
+            else
+            {
+                // With path slicing the program can have calls that were left open on the counterexample;
+                // their callees have bodies. Such a call stays open here until a query depends on it (see
+                // refinementLoopCheckPath), so every query has the answer it has with all callees inlined
+                // and the formulas hold only the callees that matter.
+                refineOpen = new HashSet<StratifiedCallSite>();
+                refineOpenSeen = refineInlined = refineChecked = 0;
+                refineReporter = new StratifiedInliningErrorReporter(null, this, svc) { refinement = true };
+                InlineForRefinement(openCallSites);
+            }
 
             // Find all the boolean constants
             var allConsts = new HashSet<VCExprVar>();
@@ -673,17 +674,6 @@ namespace CoreLib
                 allConsts.Add(v);
             }
 
-            // If the path is not ruled out with those calls open, even with every variable tracked, their
-            // callees are needed after all.
-            if (leftOpen.Count > 0)
-            {
-                var enough = refinementLoopCheckPath(new EmptyErrorReporter(), allConsts, allConsts);
-                if (StratifiedInliningVerbose > 0)
-                    Console.WriteLine("Path slicing: refinement with {0} calls open: {1}", leftOpen.Count,
-                        enough ? "enough" : "not enough, inlining them");
-                if (!enough) inlineAll(new HashSet<StratifiedCallSite>(leftOpen), false);
-            }
-
             // Now, lets start the algo
             var min = refinementLoop(new EmptyErrorReporter(), new HashSet<VCExprVar>(), allConsts, allConsts);
 
@@ -694,9 +684,62 @@ namespace CoreLib
             }
             allBoolVars = ret;
 
+            if (refineOpen != null && refineOpenSeen > 0)
+            {
+                if (StratifiedInliningVerbose > 0)
+                    Console.WriteLine("Path slicing: refinement inlined {0} of {1} calls left open", refineInlined, refineOpenSeen);
+                if (sliceCheck)
+                    Console.WriteLine("Path slicing check: passed (refinement, {0} queries)", refineChecked);
+            }
+            refineOpen = null;
+            refineReporter = null;
+
             Pop();
 
             return Outcome.Correct;
+        }
+
+        // FindLeastToVerify with path slicing: the calls that are open at the moment, the reporter that
+        // slices the counterexamples of its queries, and counts for the statistics line
+        private HashSet<StratifiedCallSite> refineOpen;
+        private StratifiedInliningErrorReporter refineReporter;
+        private int refineOpenSeen, refineInlined, refineChecked;
+
+        // Inlines the given calls and what their callees call, except the calls that may be left open.
+        private void InlineForRefinement(IEnumerable<StratifiedCallSite> sites)
+        {
+            var work = new Stack<StratifiedCallSite>(sites);
+            while (work.Count > 0)
+            {
+                var scs = work.Pop();
+                if (slicer.AlwaysReturns(scs.callSite.calleeName))
+                {
+                    if (refineOpen.Add(scs)) refineOpenSeen++;
+                    continue;
+                }
+                foreach (var next in Expand(scs).CallSites) work.Push(next);
+            }
+        }
+
+        // /pathSlicingCheck: whether the query is unsatisfiable with every open call inlined. Leaves the
+        // solver and the open calls as they were.
+        private bool RuledOutWithAllInlined(List<VCExpr> assumptions)
+        {
+            Push();
+            foreach (var a in assumptions) prover.Assert(a, true);
+            var work = new Stack<StratifiedCallSite>(refineOpen);
+            while (work.Count > 0)
+            {
+                var scs = work.Pop();
+                var body = new StratifiedVC(implName2StratifiedInliningInfo[scs.callSite.calleeName], implementations);
+                prover.Assert(prover.VCExprGen.Implies(scs.callSiteExpr, scs.Attach(body)), true);
+                foreach (var next in body.CallSites) work.Push(next);
+            }
+            var o = CheckVC(new EmptyErrorReporter());
+            Pop();
+            if (o != Outcome.Correct && o != Outcome.Errors)
+                throw new cba.Util.InternalError(string.Format("z3 ran out of resources in RefinementLoop: {0}", o));
+            return o == Outcome.Correct;
         }
 
         private HashSet<VCExprVar> refinementLoop(ProverInterface.ErrorHandler reporter, HashSet<VCExprVar> trackedVars, HashSet<VCExprVar> trackedVarsUpperBound, HashSet<VCExprVar> allVars)
@@ -758,12 +801,49 @@ namespace CoreLib
                 }
             }
 
-            var o = CheckAssumptions(reporter, assumptions);
-            if (o != Outcome.Correct && o != Outcome.Errors)
-                throw new cba.Util.InternalError(string.Format("z3 ran out of resources in RefinementLoop: {0}", o));
-            prover.LogComment("FindLeast: Query End");
+            while (true)
+            {
+                // With path slicing some calls are open (see FindLeastToVerify). An unsatisfiable query is
+                // unsatisfiable with their callees inlined too. A satisfiable one is sliced: if the path
+                // the solver found depends on none of the open calls, it is a path with the callees
+                // inlined as well; otherwise the calls it depends on are inlined and the query is asked
+                // again.
+                var slicing = refineOpen != null && refineOpen.Count > 0;
+                if (slicing)
+                {
+                    refineReporter.callSitesToExpand = new List<StratifiedCallSite>();
+                    refineReporter.sliceAccepted = false;
+                    refineReporter.sliceOverQuery = true;
+                }
+                var o = CheckAssumptions(slicing ? refineReporter : reporter, assumptions);
+                if (slicing) refineReporter.sliceOverQuery = false;
+                if (o != Outcome.Correct && o != Outcome.Errors)
+                    throw new cba.Util.InternalError(string.Format("z3 ran out of resources in RefinementLoop: {0}", o));
 
-            return (o == Outcome.Correct);
+                if (o == Outcome.Errors && slicing && !refineReporter.sliceAccepted &&
+                    refineReporter.callSitesToExpand.Count > 0)
+                {
+                    var inlined = false;
+                    foreach (var scs in refineReporter.callSitesToExpand)
+                    {
+                        if (!refineOpen.Remove(scs)) continue;
+                        inlined = true;
+                        refineInlined++;
+                        InlineForRefinement(Expand(scs).CallSites);
+                    }
+                    if (inlined) continue;
+                }
+
+                if (o == Outcome.Errors && slicing && sliceCheck)
+                {
+                    refineChecked++;
+                    if (RuledOutWithAllInlined(assumptions))
+                        throw new cba.Util.InternalError("Path slicing accepted a counterexample that is not an execution");
+                }
+
+                prover.LogComment("FindLeast: Query End");
+                return (o == Outcome.Correct);
+            }
         }
 
         private Outcome CheckAssumptions(ProverInterface.ErrorHandler reporter, List<VCExpr> assumptions)
@@ -831,6 +911,9 @@ namespace CoreLib
         public bool sliceOverQuery;
         public bool sliceAccepted;
 
+        // set for the queries of FindLeastToVerify: nothing is reported, and /pathSlicingCheck is done there
+        public bool refinement;
+
         public List<StratifiedCallSite> callSitesToExpand;
         List<Tuple<int, int>> orderedStateIds;
 
@@ -896,7 +979,7 @@ namespace CoreLib
             {
                 var allOpen = callSitesToExpand;
                 callSitesToExpand = si.slicer.Slice(mainVC, si.sliceTraceBlocks, callSitesToExpand);
-                if (callSitesToExpand.Count == 0 && si.sliceCheck)
+                if (callSitesToExpand.Count == 0 && si.sliceCheck && !refinement)
                 {
                     si.sliceClaimed = true;
                     var pin = new List<VCExpr>();
@@ -912,7 +995,7 @@ namespace CoreLib
                 else if (callSitesToExpand.Count == 0)
                 {
                     sliceAccepted = true;
-                    callback.OnCounterexample(cex, null);
+                    if (!refinement) callback.OnCounterexample(cex, null);
                     ttime += (DateTime.Now - start);
                     return;
                 }
