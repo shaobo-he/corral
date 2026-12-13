@@ -1,11 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Text;
 using Microsoft.Boogie;
-using Microsoft.Boogie.VCExprAST;
 using VC;
 
 namespace CoreLib
@@ -14,40 +13,56 @@ namespace CoreLib
     //
     // The over-approximation query leaves the results of the calls that are not inlined ("open" calls)
     // unconstrained. Corral then inlines every open call on the counterexample. This pass decides which of
-    // them the counterexample actually depends on; only those are inlined, and if there is none the
-    // counterexample is reported as it stands.
+    // them the counterexample depends on; only those are inlined, and if there is none the counterexample is
+    // reported as it stands.
     //
-    // It walks the trace forwards over the passive commands and computes, for every value, the set of open
-    // calls it may depend on (called its taint below). An open call is needed when
-    //   - its callee may fail to return (ReturningProcedures decides that), or
-    //   - a condition assumed on the trace depends on it, or
-    //   - the address of a memory write depends on it.
-    // Every other open call can stay open: replacing its unconstrained results by the results the callee
-    // really computes changes only values that no condition and no write address on the trace reads, so the
-    // same path is an execution of the program with those calls inlined.
+    // It walks the passive commands of the trace forwards and computes, for every variable, the set of open
+    // calls its value may depend on. A conjunct "v == e" that is the first mention of v defines v, and v
+    // depends on what e depends on. Every other conjunct is a condition of the path. An open call is needed
+    // when
+    //   - its callee may fail to return: ReturningProcedures does not accept it, or
+    //   - a condition of the path depends on it.
+    // The callee's preconditions need no test of their own. Under stratified inlining Boogie puts each one on
+    // the caller's path at the call: a free precondition as an assume, which is a condition, and any other as
+    // an assertion, on which the slicer gives up.
+    // Every other open call can stay open. Replacing its unconstrained results by the results the callee
+    // really computes changes only values that no condition reads, so the same path is an execution of the
+    // program with those calls inlined.
     //
-    // Memory is tracked per cell. The cell an access touches is read from the solver's model; this is
-    // sound because write addresses do not depend on the calls left open (third rule above), so they are
-    // the same in the repaired execution, and a read whose address depends on such a call depends on it
-    // itself. Anything the pass does not understand (quantifiers, lambdas, a model value it cannot get) is
-    // treated as depending on everything it mentions.
-    //
-    // The effects of an open call are its out-parameters and the globals of its modifies clause, as in the
-    // call's summary predicate.
+    // Only the path is read, never the values of the solver's model. An expression depends on every variable
+    // it mentions, except where it reads a map. A read goes back through the writes the path made to the map,
+    // also across the procedure instances the map passed through: a write to the same address gives the
+    // value read, and a write to a different address is passed over; a write that may or may not be to the
+    // same address adds its address, its value and the read's address. Where the map comes from anything
+    // else (an input of the path, an open call), the read depends on that map and on the address. Two
+    // addresses are the same when the path's definitions make them the same sum of values and a constant,
+    // and different when only the constants differ (integer arithmetic). The effects of an open call are its
+    // out-parameters and the globals of its modifies clause, as in the call's summary predicate.
     public sealed class TraceSlicer
     {
         private readonly StratifiedInlining si;
-        private readonly Dictionary<string, List<Expr>> returning; // with their preconditions
-        private readonly Dictionary<Function, int> funcKind = new Dictionary<Function, int>();
-        private readonly SubstitutingVCExprVisitor substVisitor;
+        private readonly HashSet<string> returning;
 
         // state of one run
         private Dictionary<StratifiedVC, List<Block>> trace;
         private Dictionary<StratifiedCallSite, int> sourceId;
+        private List<GlobalVariable> globals;
         private ulong[] needed;
+        private ulong[] mayNotReturn, byCondition, byQuantified; // why calls are needed, for the statistics
+        private Dictionary<Variable, int> globalIndex;
+        private int frames, fresh;
+        private Dictionary<string, int> atoms; // opaque values, by their structure
+        private Dictionary<Variable, int> varIds;
+
+        // constants that the axioms fix to a number (SMACK places the globals this way)
+        private readonly Dictionary<Constant, BigInteger> constValue;
+        private readonly Dictionary<NAryExpr, Expr> expanded = new Dictionary<NAryExpr, Expr>(ReferenceEqualityComparer.Instance);
+        private const int MaxDepth = 200, MaxSteps = 50000;
 
         // statistics over the life of this stratified-inlining instance
-        public int Runs, OpenSeen, OpenDropped, Confirmed, ModelQueries, ModelFailures, GaveUp;
+        public int Runs, OpenSeen, OpenDropped, Confirmed, GaveUp;
+        public int KeptMayNotReturn, KeptCondition, KeptOnlyQuantified;
+        public long Reads, ReadsByAddress, ReadsTooLong;
         public readonly Stopwatch Time = new Stopwatch();
         public readonly Dictionary<string, int> DroppedByCallee = new Dictionary<string, int>();
         public readonly Dictionary<string, int> GaveUpWhy = new Dictionary<string, int>();
@@ -67,11 +82,73 @@ namespace CoreLib
         {
             this.si = si;
             returning = ReturningProcedures.Compute(program);
-            substVisitor = new SubstitutingVCExprVisitor(si.prover.VCExprGen);
+            constValue = ConstantValues(program);
+        }
+
+        private Dictionary<Constant, BigInteger> ConstantValues(Program program)
+        {
+            var ret = new Dictionary<Constant, BigInteger>();
+            var defs = new List<(Constant, Expr)>();
+            foreach (var ax in program.Axioms)
+            {
+                if (ax.Expr is NAryExpr n && n.Fun is BinaryOperator op && op.Op == BinaryOperator.Opcode.Eq &&
+                    n.Args[0] is IdentifierExpr id && id.Decl is Constant c && c.TypedIdent.Type.IsInt)
+                    defs.Add((c, n.Args[1]));
+            }
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                foreach (var (c, e) in defs)
+                {
+                    if (!ret.ContainsKey(c) && TryValue(e, ret, 0, out var v))
+                    {
+                        ret[c] = v;
+                        changed = true;
+                    }
+                }
+            }
+            return ret;
+        }
+
+        // the value of an expression of numbers and such constants
+        private bool TryValue(Expr e, Dictionary<Constant, BigInteger> known, int depth, out BigInteger v)
+        {
+            v = BigInteger.Zero;
+            if (depth > MaxDepth) return false;
+            switch (e)
+            {
+                case LiteralExpr lit when lit.isBigNum:
+                    v = lit.asBigNum.ToBigInteger;
+                    return true;
+                case IdentifierExpr id when id.Decl is Constant c:
+                    return known.TryGetValue(c, out v);
+                case NAryExpr n:
+                    if (n.Fun is FunctionCall)
+                        return Expand(n) is Expr body && TryValue(body, known, depth + 1, out v);
+                    if (n.Fun is UnaryOperator u && u.Op == UnaryOperator.Opcode.Neg)
+                    {
+                        if (!TryValue(n.Args[0], known, depth + 1, out var x)) return false;
+                        v = -x;
+                        return true;
+                    }
+                    if (n.Fun is BinaryOperator b && n.Args.Count == 2 &&
+                        TryValue(n.Args[0], known, depth + 1, out var l) && TryValue(n.Args[1], known, depth + 1, out var r))
+                    {
+                        switch (b.Op)
+                        {
+                            case BinaryOperator.Opcode.Add: v = l + r; return true;
+                            case BinaryOperator.Opcode.Sub: v = l - r; return true;
+                            case BinaryOperator.Opcode.Mul: v = l * r; return true;
+                        }
+                    }
+                    return false;
+                default:
+                    return false;
+            }
         }
 
         // A call to this procedure may be left open: the procedure can always return.
-        public bool AlwaysReturns(string proc) => returning.ContainsKey(proc);
+        public bool AlwaysReturns(string proc) => returning.Contains(proc);
 
         // Returns the open calls on the trace that have to be inlined; `open` lists all of them.
         public List<StratifiedCallSite> Slice(StratifiedVC main, Dictionary<StratifiedVC, List<Block>> traceBlocks,
@@ -85,13 +162,20 @@ namespace CoreLib
                 trace = traceBlocks;
                 sourceId = new Dictionary<StratifiedCallSite, int>();
                 for (int i = 0; i < open.Count; i++) sourceId[open[i]] = i;
-                needed = null;
+                globals = si.program.GlobalVariables.ToList();
+                globalIndex = new Dictionary<Variable, int>();
+                for (int k = 0; k < globals.Count; k++) globalIndex[globals[k]] = k;
+                needed = mayNotReturn = byCondition = byQuantified = null;
+                frames = 0;
+                fresh = 0;
+                atoms = new Dictionary<string, int>();
+                varIds = new Dictionary<Variable, int>();
 
                 // quick exit: nothing can be left open when no open callee is known to return
-                if (!open.Any(scs => returning.ContainsKey(scs.callSite.calleeName)))
+                if (!open.Any(scs => returning.Contains(scs.callSite.calleeName)))
                     return open;
 
-                Process(new Frame(main, null));
+                Process(new Frame(main, frames++));
 
                 var keep = new List<StratifiedCallSite>();
                 for (int i = 0; i < open.Count; i++)
@@ -99,6 +183,12 @@ namespace CoreLib
                     if (TaintSet.Contains(needed, i))
                     {
                         keep.Add(open[i]);
+                        if (TaintSet.Contains(mayNotReturn, i)) KeptMayNotReturn++;
+                        else
+                        {
+                            KeptCondition++;
+                            if (!TaintSet.Contains(byCondition, i)) KeptOnlyQuantified++;
+                        }
                     }
                     else
                     {
@@ -119,6 +209,10 @@ namespace CoreLib
             {
                 trace = null;
                 sourceId = null;
+                globals = null;
+                globalIndex = null;
+                atoms = null;
+                varIds = null;
                 Time.Stop();
             }
         }
@@ -128,23 +222,27 @@ namespace CoreLib
             public SliceGiveUp(string why) : base(why) { }
         }
 
-        #region Frames
-
         // One procedure instance on the trace.
         private sealed class Frame
         {
             public readonly StratifiedVC Svc;
-            public readonly StratifiedCallSite Via; // call site it is attached to; null for main
-            public readonly Dictionary<Variable, object> Env = new Dictionary<Variable, object>();
-            public VCExprSubstitution Subst;
-            public HashSet<VCExprVar> Unmapped;
-            public Dictionary<string, string> ModelCache;
-            public Dictionary<Variable, List<Pointwise>> Pending; // maps being defined cell by cell
+            public readonly int Id;
+            public readonly Dictionary<Variable, ulong[]> Env = new Dictionary<Variable, ulong[]>();
 
-            public Frame(StratifiedVC svc, StratifiedCallSite via)
+            // for reads of maps: the definitions of this instance, and where the values of its inputs come
+            // from (the caller's arguments; the outputs of the calls it inlines)
+            public readonly Dictionary<Variable, Expr> Def = new Dictionary<Variable, Expr>();
+            public readonly Dictionary<Variable, Arg> Bound = new Dictionary<Variable, Arg>();
+            public Frame Caller;
+            public IList<Expr> CallArgs;
+            public Dictionary<Variable, int> InParamIndex;
+            public readonly Dictionary<Variable, Form> Forms = new Dictionary<Variable, Form>();
+            public readonly Dictionary<Expr, Form> ExprForms = new Dictionary<Expr, Form>(ReferenceEqualityComparer.Instance);
+
+            public Frame(StratifiedVC svc, int id)
             {
                 Svc = svc;
-                Via = via;
+                Id = id;
             }
         }
 
@@ -179,16 +277,13 @@ namespace CoreLib
                         continue;
                     }
 
-                    // the variable of a call site: a control variable of the encoding, not a program value
-                    if (assume.Attributes.FindBoolAttribute(StratifiedVerificationConditionGeneratorBase.callSiteVarAttr))
-                        continue;
-
                     if (assume.Expr is NAryExpr app && app.Fun is FunctionCall fc &&
-                        fc.FunctionName.StartsWith(StratifiedVerificationConditionGeneratorBase.recordProcName))
+                        fc.FunctionName.StartsWith(StratifiedVerificationConditionGeneratorBase.recordProcName) &&
+                        !(fc.Func != null && (fc.Func.Body != null || fc.Func.DefinitionBody != null || fc.Func.DefinitionAxioms.Any())))
                     {
                         // values recorded for the trace; an uninterpreted predicate, never a constraint.
                         // They are read all the same (see Assume).
-                        foreach (var a in app.Args) Any(a, f);
+                        foreach (var a in app.Args) Dep(a, f);
                         continue;
                     }
 
@@ -203,9 +298,9 @@ namespace CoreLib
         // conjunct is a condition the path has to satisfy.
         //
         // "Has not occurred yet" is "has no entry in Env", so every earlier mention of a variable has to make
-        // an entry, also where the mention is not a constraint: the arguments of a call that is not inlined,
-        // recorded values, and the variables of a map definition that is still being collected. Otherwise
-        // "call r := f(v); assume v == r" would pass as a definition of v although it asks f(v) == v.
+        // an entry, also where the mention is not a constraint: the arguments of a call that is not inlined
+        // and recorded values. Otherwise "call r := f(v); assume v == r" would pass as a definition of v
+        // although it asks f(v) == v.
         private void Assume(Frame f, Expr e, bool exit, Implementation impl)
         {
             if (e is NAryExpr n && n.Fun is BinaryOperator op)
@@ -219,205 +314,21 @@ namespace CoreLib
 
                 if ((op.Op == BinaryOperator.Opcode.Eq || op.Op == BinaryOperator.Opcode.Iff) &&
                     n.Args[0] is IdentifierExpr lhs && lhs.Decl != null && !f.Env.ContainsKey(lhs.Decl) &&
-                    (f.Pending == null || !f.Pending.ContainsKey(lhs.Decl)) &&
                     (lhs.Decl is LocalVariable || (exit && lhs.Decl is Constant && IsOutputConstant(lhs.Decl, impl))) &&
                     !Mentions(n.Args[1], lhs.Decl))
                 {
-                    f.Env[lhs.Decl] = IsMap(lhs.Decl) ? (object)Map(n.Args[1], f) : Value(n.Args[1], f);
+                    f.Env[lhs.Decl] = Dep(n.Args[1], f);
+                    f.Def[lhs.Decl] = n.Args[1];
                     return;
                 }
             }
 
-            if (TryPointwise(f, e)) return;
-            Need(Value(e, f)); // a condition of the path
+            // a condition of the path
+            var t = Dep(e, f);
+            Need(t);
+            if (e is QuantifierExpr) byQuantified = TaintSet.Union(byQuantified, t);
+            else byCondition = TaintSet.Union(byCondition, t);
         }
-
-        #region Maps defined cell by cell
-
-        // "forall x :: G(x) ==> M[x] == E(x)" for a map M that nothing has constrained yet does not restrict
-        // the path: it says what M holds where G is true. SMACK's memset and memcpy are written this way.
-        // Several such statements about one map are collected until the map is first read. They restrict the
-        // path only if two of them cover the same cell, so that case is checked: for the cells that hold a
-        // tainted value the model says which statements apply, and for all other cells the statements must
-        // be untainted unless there is just one.
-        private sealed class Pointwise
-        {
-            public int Group; // the branches of one if-then-else never cover the same cell
-            public Variable X;
-            public List<(Expr, bool)> Guards; // each with the truth value it must have
-            public Expr Value;
-        }
-
-        private bool TryPointwise(Frame f, Expr e)
-        {
-            if (!(e is ForallExpr q) || q.Dummies.Count != 1 || q.TypeParameters.Count != 0) return false;
-            var x = q.Dummies[0];
-            var body = q.Body;
-            var guards = new List<(Expr, bool)>();
-            if (body is NAryExpr imp && imp.Fun is BinaryOperator io && io.Op == BinaryOperator.Opcode.Imp)
-            {
-                guards.Add((imp.Args[0], true));
-                body = imp.Args[1];
-            }
-            if (!(body is NAryExpr eq) || !(eq.Fun is BinaryOperator eo) ||
-                (eo.Op != BinaryOperator.Opcode.Eq && eo.Op != BinaryOperator.Opcode.Iff))
-                return false;
-            if (!(eq.Args[0] is NAryExpr sel) || !(sel.Fun is MapSelect) || sel.Args.Count != 2) return false;
-            if (!(sel.Args[0] is IdentifierExpr mv) || !(sel.Args[1] is IdentifierExpr ix) || ix.Decl != x) return false;
-            var m = mv.Decl;
-            if (m == null || !(m is LocalVariable || m is Formal) || f.Env.ContainsKey(m)) return false;
-            if (Mentions(eq.Args[1], m) || guards.Any(g => Mentions(g.Item1, m))) return false;
-
-            // everything the statement mentions has occurred from here on (see Assume); a map among them
-            // that is itself still being collected is complete now
-            var mentioned = new IdCollector();
-            foreach (var g in guards) mentioned.VisitExpr(g.Item1);
-            mentioned.VisitExpr(eq.Args[1]);
-            foreach (var v in mentioned.Vars) Lookup(v, f);
-            if (f.Env.ContainsKey(m)) return false;
-
-            if (f.Pending == null) f.Pending = new Dictionary<Variable, List<Pointwise>>();
-            if (!f.Pending.TryGetValue(m, out var list)) f.Pending[m] = list = new List<Pointwise>();
-            Split(list, list.Count == 0 ? 0 : list[list.Count - 1].Group + 1, x, guards, eq.Args[1], 0);
-            return true;
-        }
-
-        private static void Split(List<Pointwise> list, int group, Variable x, List<(Expr, bool)> guards, Expr value,
-            int depth)
-        {
-            if (depth < 4 && value is NAryExpr n && n.Fun is IfThenElse)
-            {
-                Split(list, group, x, new List<(Expr, bool)>(guards) { (n.Args[0], true) }, n.Args[1], depth + 1);
-                Split(list, group, x, new List<(Expr, bool)>(guards) { (n.Args[0], false) }, n.Args[2], depth + 1);
-                return;
-            }
-            list.Add(new Pointwise { Group = group, X = x, Guards = guards, Value = value });
-        }
-
-        private static Expr At(Expr e, Variable x, BigInteger a)
-        {
-            var value = new Dictionary<Variable, Expr>
-                { [x] = Expr.Literal(Microsoft.BaseTypes.BigNum.FromBigInt(a)) };
-            return Substituter.Apply(Substituter.SubstitutionFromDictionary(value), e);
-        }
-
-        // E is M[x] or M[c + x] for a map M and an offset c that do not mention x
-        private bool ReadOf(Expr e, Variable x, out Expr map, out Expr offset)
-        {
-            map = null;
-            offset = null;
-            if (!(e is NAryExpr n) || n.Args.Count != 2) return false;
-            if (!(n.Fun is MapSelect) && !(n.Fun is FunctionCall fc && fc.Func != null && Kind(fc.Func) == 1)) return false;
-            if (Mentions(n.Args[0], x)) return false;
-            map = n.Args[0];
-            var index = n.Args[1];
-            if (index is IdentifierExpr id && id.Decl == x) return true;
-            if (!(index is NAryExpr sum) || sum.Args.Count != 2 || !IsPlus(sum.Fun)) return false;
-            for (int k = 0; k < 2; k++)
-            {
-                if (sum.Args[k] is IdentifierExpr v && v.Decl == x && !Mentions(sum.Args[1 - k], x))
-                {
-                    offset = sum.Args[1 - k];
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool IsPlus(IAppliable fun)
-        {
-            if (fun is BinaryOperator op) return op.Op == BinaryOperator.Opcode.Add;
-            if (!(fun is FunctionCall fc) || fc.Func?.Body == null || fc.Func.InParams.Count != 2) return false;
-            return fc.Func.Body is NAryExpr b && b.Fun is BinaryOperator bo && bo.Op == BinaryOperator.Opcode.Add &&
-                   b.Args[0] is IdentifierExpr p0 && p0.Decl == fc.Func.InParams[0] &&
-                   b.Args[1] is IdentifierExpr p1 && p1.Decl == fc.Func.InParams[1];
-        }
-
-        // true unless the model says that one of the guards fails at address a
-        private bool Applies(Pointwise p, BigInteger a, Frame f)
-        {
-            foreach (var (g, wanted) in p.Guards)
-            {
-                if (!ModelString(At(g, p.X, a), f, out var v)) continue;
-                if (string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) != wanted) return false;
-            }
-            return true;
-        }
-
-        private MapTaint Finish(Frame f, Variable m)
-        {
-            var list = f.Pending[m];
-            f.Pending.Remove(m);
-
-            ulong[] guardTaint = null;
-            foreach (var p in list)
-            foreach (var (g, _) in p.Guards)
-                guardTaint = TaintSet.Union(guardTaint, FreeVariables(g, f));
-
-            // per statement: the taint of the value outside the cells looked at one by one, and those cells
-            var rests = new ulong[list.Count][];
-            var exact = new bool[list.Count];
-            var cells = new HashSet<BigInteger>();
-            ulong[] everything = guardTaint;
-            for (int i = 0; i < list.Count; i++)
-            {
-                var p = list[i];
-                if (!Mentions(p.Value, p.X))
-                {
-                    rests[i] = Any(p.Value, f);
-                }
-                else if (ReadOf(p.Value, p.X, out var mapExpr, out var offset))
-                {
-                    var src = Map(mapExpr, f);
-                    var offsetTaint = offset == null ? null : Value(offset, f);
-                    var shift = BigInteger.Zero;
-                    if (offsetTaint == null && (offset == null || ModelValue(offset, f, out shift)))
-                    {
-                        exact[i] = true;
-                        rests[i] = src.Rest;
-                        foreach (var cell in src.Cells) cells.Add(cell - shift);
-                    }
-                    else
-                        rests[i] = TaintSet.Union(src.Any, offsetTaint);
-                    everything = TaintSet.Union(everything, src.Any);
-                }
-                else
-                    rests[i] = FreeVariables(p.Value, f);
-                everything = TaintSet.Union(everything, rests[i]);
-            }
-
-            if (guardTaint != null)
-            {
-                // which cells are written depends on a dropped call
-                Need(guardTaint);
-                return MapTaint.All(everything);
-            }
-
-            ulong[] rest = null;
-            foreach (var r in rests) rest = TaintSet.Union(rest, r);
-            bool several = list.Select(p => p.Group).Distinct().Count() > 1;
-            if (several) Need(rest);
-
-            var result = MapTaint.All(rest);
-            foreach (var a in cells)
-            {
-                ulong[] t = null;
-                int first = -1;
-                bool overlap = false;
-                for (int i = 0; i < list.Count; i++)
-                {
-                    if (!Applies(list[i], a, f)) continue;
-                    if (first < 0) first = list[i].Group;
-                    else if (list[i].Group != first) overlap = true;
-                    t = TaintSet.Union(t, exact[i] ? Any(At(list[i].Value, list[i].X, a), f) : rests[i]);
-                }
-                if (overlap) Need(t);
-                result = result.Set(a, t);
-            }
-            return result;
-        }
-
-        #endregion
 
         private static bool IsOutputConstant(Variable v, Implementation impl)
         {
@@ -427,31 +338,28 @@ namespace CoreLib
         // assume callee(globals before, in-parameters, out-parameters, modified globals after)
         private void Call(Frame f, StratifiedCallSite site, NAryExpr app)
         {
-            var calleeInfo = si.implName2StratifiedInliningInfo[site.callSite.calleeName];
-            var calleeImpl = calleeInfo.Implementation;
-            var globals = si.program.GlobalVariables.ToList();
+            var calleeImpl = si.implName2StratifiedInliningInfo[site.callSite.calleeName].Implementation;
             int nIn = globals.Count + calleeImpl.InParams.Count;
             var args = app.Args;
 
             if (si.attachedVC.TryGetValue(site, out var calleeVc))
             {
-                var g = new Frame(calleeVc, site);
-                for (int k = 0; k < globals.Count; k++) g.Env[globals[k]] = Abstract(args[k], f);
+                var g = new Frame(calleeVc, frames++) { Caller = f, CallArgs = args, InParamIndex = InParamIndex(calleeImpl) };
+                for (int k = 0; k < globals.Count; k++) g.Env[globals[k]] = Dep(args[k], f);
                 for (int k = 0; k < calleeImpl.InParams.Count; k++)
-                    g.Env[calleeImpl.InParams[k]] = Abstract(args[globals.Count + k], f);
+                    g.Env[calleeImpl.InParams[k]] = Dep(args[globals.Count + k], f);
 
                 Process(g);
 
                 // outputs, in the order of the exit assume: out-parameters, then modified globals
-                var outs = OutputConstants(g, calleeImpl);
+                var outs = OutputConstants(calleeImpl);
                 if (outs.Count != args.Count - nIn) throw new SliceGiveUp("outputs of " + calleeImpl.Name + ": " + outs.Count + " vs " + (args.Count - nIn));
                 for (int k = nIn; k < args.Count; k++)
                 {
                     var target = (args[k] as IdentifierExpr)?.Decl;
                     if (target == null) throw new SliceGiveUp("output argument is not a variable");
-                    int o = k - nIn;
-                    if (!g.Env.TryGetValue(outs[o], out var val)) throw new SliceGiveUp("exit of " + calleeImpl.Name + " not on the trace");
-                    f.Env[target] = IsMap(target) ? (val as MapTaint ?? MapTaint.Clean) : (val as ulong[]);
+                    if (!g.Env.TryGetValue(outs[k - nIn], out var t)) throw new SliceGiveUp("exit of " + calleeImpl.Name + " not on the trace");
+                    if (Output(f, target, t)) f.Bound[target] = new Arg(new IdentifierExpr(Token.NoToken, outs[k - nIn]), g);
                 }
                 return;
             }
@@ -459,45 +367,57 @@ namespace CoreLib
             // an open call: its outputs are unconstrained in the model
             if (!sourceId.TryGetValue(site, out var id)) throw new SliceGiveUp("open call not listed: " + site.callSite.calleeName);
             var src = TaintSet.Of(id);
-            for (int k = 0; k < nIn; k++) Abstract(args[k], f); // the call reads them (see Assume)
-            if (!ReturnsHere(f, site, calleeImpl.Proc, globals, args)) Need(src);
+            for (int k = 0; k < nIn; k++) Dep(args[k], f); // the call reads them (see Assume)
+            if (!returning.Contains(site.callSite.calleeName))
+            {
+                Need(src);
+                mayNotReturn = TaintSet.Union(mayNotReturn, src);
+            }
             for (int k = nIn; k < args.Count; k++)
             {
                 var target = (args[k] as IdentifierExpr)?.Decl;
                 if (target == null)
                 {
                     Need(src);
+                    byCondition = TaintSet.Union(byCondition, src);
                     continue;
                 }
-                f.Env[target] = IsMap(target) ? (object)MapTaint.All(src) : src;
+                Output(f, target, src);
             }
         }
 
-        // The callee has a returning execution from the state at this call: it is one of the accepted
-        // procedures and each of its preconditions holds here whatever the dropped calls return.
-        private bool ReturnsHere(Frame f, StratifiedCallSite site, Procedure callee, List<GlobalVariable> globals,
-            IList<Expr> args)
+        // A variable that receives an output of a call. It is new at the call; if it has occurred before, the
+        // call's result is constrained by that earlier mention, which is then a condition. Returns whether
+        // the variable is new.
+        private bool Output(Frame f, Variable target, ulong[] t)
         {
-            if (!returning.TryGetValue(site.callSite.calleeName, out var conditions)) return false;
-            if (conditions.Count == 0) return true;
-            var actual = new Dictionary<Variable, Expr>();
-            for (int k = 0; k < globals.Count; k++) actual[globals[k]] = args[k];
-            for (int k = 0; k < callee.InParams.Count; k++) actual[callee.InParams[k]] = args[globals.Count + k];
-            var subst = Substituter.SubstitutionFromDictionary(actual);
-            foreach (var cond in conditions)
+            if (f.Env.TryGetValue(target, out var before))
             {
-                var here = Substituter.Apply(subst, cond);
-                if (Value(here, f) != null) return false;
-                if (!ModelString(here, f, out var v) || !string.Equals(v, "true", StringComparison.OrdinalIgnoreCase))
-                    return false;
+                var both = TaintSet.Union(before, t);
+                Need(both);
+                byCondition = TaintSet.Union(byCondition, both);
+                return false;
             }
+            f.Env[target] = t;
             return true;
+        }
+
+        private readonly Dictionary<Implementation, Dictionary<Variable, int>> inParamIndex =
+            new Dictionary<Implementation, Dictionary<Variable, int>>();
+
+        private Dictionary<Variable, int> InParamIndex(Implementation impl)
+        {
+            if (inParamIndex.TryGetValue(impl, out var cached)) return cached;
+            var ret = new Dictionary<Variable, int>();
+            for (int k = 0; k < impl.InParams.Count; k++) ret[impl.InParams[k]] = k;
+            inParamIndex[impl] = ret;
+            return ret;
         }
 
         private readonly Dictionary<Implementation, List<Variable>> outputConstants =
             new Dictionary<Implementation, List<Variable>>();
 
-        private List<Variable> OutputConstants(Frame g, Implementation impl)
+        private List<Variable> OutputConstants(Implementation impl)
         {
             if (outputConstants.TryGetValue(impl, out var cached)) return cached;
             var ret = new List<Variable>();
@@ -526,49 +446,9 @@ namespace CoreLib
             }
         }
 
-        #endregion
-
-        #region Abstract evaluation
-
-        private static bool IsMap(Variable v)
-        {
-            return v.TypedIdent.Type.IsMap;
-        }
-
-        private static bool IsMap(Expr e)
-        {
-            switch (e)
-            {
-                case IdentifierExpr id:
-                    return id.Decl != null && IsMap(id.Decl);
-                case OldExpr o:
-                    return IsMap(o.Expr);
-                case LambdaExpr _:
-                    return true;
-                case NAryExpr n:
-                    if (n.Fun is MapStore) return true;
-                    if (n.Fun is MapSelect) return n.Type != null && n.Type.IsMap;
-                    if (n.Fun is IfThenElse) return IsMap(n.Args[1]);
-                    if (n.Fun is FunctionCall fc)
-                        return fc.Func != null && fc.Func.OutParams[0].TypedIdent.Type.IsMap;
-                    return false;
-                default:
-                    return false;
-            }
-        }
-
-        private object Abstract(Expr e, Frame f)
-        {
-            return IsMap(e) ? (object)Map(e, f) : Value(e, f);
-        }
-
-        private ulong[] Any(Expr e, Frame f)
-        {
-            return IsMap(e) ? Map(e, f).Any : Value(e, f);
-        }
-
-        // taint of a non-map expression
-        private ulong[] Value(Expr e, Frame f)
+        // The open calls the value of e may depend on: those of every variable it mentions, except that a read
+        // of a map is followed back through the writes to it (see Read).
+        private ulong[] Dep(Expr e, Frame f, int depth = 0)
         {
             switch (e)
             {
@@ -576,324 +456,299 @@ namespace CoreLib
                     return null;
                 case IdentifierExpr id:
                     return Lookup(id.Decl, f);
-                case OldExpr o:
-                    return Value(o.Expr, f);
-                case NAryExpr n:
-                    if (n.Fun is MapSelect)
-                        return Select(n.Args[0], n.Args, 1, n.Args.Count, f);
-                    if (n.Fun is FunctionCall fc && fc.Func != null)
-                    {
-                        int kind = Kind(fc.Func);
-                        if (kind == 1) return Select(n.Args[0], n.Args, 1, 2, f);
-                        if (kind == 3) return Value(Expand(fc.Func, n.Args), f);
-                    }
+                case NAryExpr n when depth < MaxDepth:
+                    if (n.Fun is MapSelect sel && sel.Arity == 1 && n.Args.Count == 2)
+                        return Read(n.Args[0], n.Args[1], f, depth + 1);
+                    if (n.Fun is FunctionCall && Expand(n) is Expr body)
+                        return Dep(body, f, depth + 1);
                     ulong[] t = null;
-                    foreach (var a in n.Args) t = TaintSet.Union(t, Any(a, f));
+                    foreach (var a in n.Args) t = TaintSet.Union(t, Dep(a, f, depth + 1));
                     return t;
                 default:
-                    return FreeVariables(e, f);
-            }
-        }
-
-        // taint of a map expression, per cell
-        private MapTaint Map(Expr e, Frame f)
-        {
-            switch (e)
-            {
-                case IdentifierExpr id:
-                    return LookupMap(id.Decl, f);
-                case OldExpr o:
-                    return Map(o.Expr, f);
-                case NAryExpr n:
-                    if (n.Fun is MapStore)
-                        return Store(n.Args[0], n.Args, 1, n.Args.Count - 1, n.Args[n.Args.Count - 1], f);
-                    if (n.Fun is IfThenElse)
-                    {
-                        var a = Map(n.Args[1], f);
-                        var b = Map(n.Args[2], f);
-                        var t = TaintSet.Union(TaintSet.Union(a.Any, b.Any), Value(n.Args[0], f));
-                        return t == null ? MapTaint.Clean : MapTaint.All(t);
-                    }
-                    if (n.Fun is FunctionCall fc && fc.Func != null)
-                    {
-                        int kind = Kind(fc.Func);
-                        if (kind == 2) return Store(n.Args[0], n.Args, 1, 2, n.Args[2], f);
-                        if (kind == 3) return Map(Expand(fc.Func, n.Args), f);
-                    }
+                    var c = new IdCollector();
+                    c.VisitExpr(e);
+                    if (c.HasCode) throw new SliceGiveUp("a code expression");
                     ulong[] u = null;
-                    foreach (var arg in n.Args) u = TaintSet.Union(u, Any(arg, f));
-                    return u == null ? MapTaint.Clean : MapTaint.All(u);
-                default:
-                    var fv = FreeVariables(e, f);
-                    return fv == null ? MapTaint.Clean : MapTaint.All(fv);
+                    foreach (var v in c.Vars) u = TaintSet.Union(u, Lookup(v, f));
+                    return u;
             }
         }
 
-        private ulong[] Lookup(Variable v, Frame f)
+        // map[addr] in frame f
+        private ulong[] Read(Expr map, Expr addr, Frame f, int depth)
         {
-            if (v == null || v is BoundVariable) return null;
-            if (IsMap(v)) return LookupMap(v, f).Any;
-            if (f.Env.TryGetValue(v, out var val)) return val as ulong[];
-            f.Env[v] = null; // an input of the path: a parameter of main, a havocked value, a constant
+            Reads++;
+            var addrDep = Dep(addr, f, depth);
+            var a = FormOf(addr, f, depth);
+            if (map is IdentifierExpr mentioned) Lookup(mentioned.Decl, f); // a mention (see Assume)
+            ulong[] acc = null;
+            var undecided = false;
+            var mf = f;
+            for (int steps = 0; steps < MaxSteps; steps++)
+            {
+                if (map is NAryExpr st && st.Fun is MapStore ms && ms.Arity == 1 && st.Args.Count == 3)
+                {
+                    var same = Same(a, FormOf(st.Args[1], mf, depth));
+                    if (same == true)
+                    {
+                        if (!undecided) ReadsByAddress++;
+                        return TaintSet.Union(TaintSet.Union(acc, Dep(st.Args[2], mf, depth)), undecided ? addrDep : null);
+                    }
+                    if (same == null)
+                    {
+                        acc = TaintSet.Union(acc, TaintSet.Union(Dep(st.Args[1], mf, depth), Dep(st.Args[2], mf, depth)));
+                        undecided = true;
+                    }
+                    map = st.Args[0];
+                    continue;
+                }
+                if (map is NAryExpr app && app.Fun is FunctionCall && Expand(app) is Expr body)
+                {
+                    map = body;
+                    continue;
+                }
+                if (map is IdentifierExpr id && id.Decl != null && !(id.Decl is BoundVariable))
+                {
+                    var next = Resolve(id.Decl, mf);
+                    if (next == null) return TaintSet.Union(TaintSet.Union(acc, Lookup(id.Decl, mf)), addrDep);
+                    map = next.E;
+                    mf = next.F;
+                    continue;
+                }
+                return TaintSet.Union(TaintSet.Union(acc, Dep(map, mf, depth)), addrDep);
+            }
+            ReadsTooLong++;
+            return TaintSet.Union(TaintSet.Union(acc, Dep(map, mf, depth)), addrDep);
+        }
+
+        // Where the value of v in frame f comes from: its definition on the path, the output of a call inlined
+        // there, or for an input of the procedure, the argument of the call. Null if none of these.
+        private Arg Resolve(Variable v, Frame f)
+        {
+            if (f.Def.TryGetValue(v, out var e)) return new Arg(e, f);
+            if (f.Bound.TryGetValue(v, out var b)) return b;
+            if (f.Caller != null)
+            {
+                if (v is GlobalVariable && globalIndex.TryGetValue(v, out var k)) return new Arg(f.CallArgs[k], f.Caller);
+                if (f.InParamIndex.TryGetValue(v, out var j)) return new Arg(f.CallArgs[globals.Count + j], f.Caller);
+            }
             return null;
         }
 
-        private MapTaint LookupMap(Variable v, Frame f)
+        // an expression of a frame
+        private sealed class Arg
         {
-            if (v == null || v is BoundVariable) return MapTaint.Clean;
-            if (f.Pending != null && f.Pending.ContainsKey(v))
+            public readonly Expr E;
+            public readonly Frame F;
+
+            public Arg(Expr e, Frame f)
             {
-                var defined = Finish(f, v);
-                f.Env[v] = defined;
-                return defined;
+                E = e;
+                F = f;
             }
-            if (f.Env.TryGetValue(v, out var val)) return val as MapTaint ?? MapTaint.Clean;
-            f.Env[v] = MapTaint.Clean;
-            return MapTaint.Clean;
         }
 
-        private ulong[] Select(Expr map, IList<Expr> args, int from, int to, Frame f)
+        // the body of an {:inline} function applied to the arguments
+        private Expr Expand(NAryExpr n)
         {
-            var m = Map(map, f);
-            ulong[] ti = null;
-            for (int i = from; i < to; i++) ti = TaintSet.Union(ti, Any(args[i], f));
-            if (ti != null) return TaintSet.Union(ti, m.Any);
-            if (m.Any == null) return null;
-            if (to - from == 1 && ModelValue(args[from], f, out var addr)) return m.Get(addr);
-            return m.Any;
+            if (!(n.Fun is FunctionCall fc) || fc.Func == null || fc.Func.Body == null) return null;
+            if (expanded.TryGetValue(n, out var x)) return x;
+            var fn = fc.Func;
+            if (fn.TypeParameters.Count == 0 && fn.InParams.Count == n.Args.Count)
+            {
+                var map = new Dictionary<Variable, Expr>();
+                for (int i = 0; i < n.Args.Count; i++) map[fn.InParams[i]] = n.Args[i];
+                x = Substituter.Apply(Substituter.SubstitutionFromDictionary(map), fn.Body);
+            }
+            expanded[n] = x;
+            return x;
         }
 
-        private MapTaint Store(Expr map, IList<Expr> args, int from, int to, Expr value, Frame f)
+        // Whether two addresses are the same (true), different (false), or either (null).
+        private static bool? Same(Form a, Form b)
         {
-            var m = Map(map, f);
-            ulong[] ti = null;
-            for (int i = from; i < to; i++) ti = TaintSet.Union(ti, Any(args[i], f));
-            var tv = Any(value, f);
-            if (ti != null)
+            if (a.Terms.Length != b.Terms.Length) return null;
+            for (int i = 0; i < a.Terms.Length; i++)
             {
-                // the cell written must not depend on a dropped call
-                Need(ti);
-                return m.Weak(TaintSet.Union(tv, ti));
+                if (a.Terms[i].Atom != b.Terms[i].Atom || a.Terms[i].Coef != b.Terms[i].Coef) return null;
             }
-            if (tv == null && m.Any == null) return m;
-            if (to - from == 1 && ModelValue(args[from], f, out var addr)) return m.Set(addr, tv);
-            return tv == null ? m : m.Weak(tv);
+            return a.Const == b.Const;
         }
 
-        // 1: f(M, p) = M[p]; 2: f(M, p, v) = M[p := v]; 3: another function with a body over maps; 0: opaque
-        private int Kind(Function fn)
+        // A number as a sum of opaque values with coefficients, sorted by atom, and a constant. An atom
+        // stands for one value: a variable of one frame that the path does not define, or an operation other
+        // than +, - and * by a constant, keyed by the operation and the forms of its arguments.
+        private sealed class Form
         {
-            if (funcKind.TryGetValue(fn, out var k)) return k;
-            k = 0;
-            if (fn.Body is NAryExpr b)
+            public readonly (int Atom, BigInteger Coef)[] Terms;
+            public readonly BigInteger Const;
+            private string key;
+
+            private static readonly (int, BigInteger)[] none = new (int, BigInteger)[0];
+
+            private Form((int, BigInteger)[] terms, BigInteger c)
             {
-                bool formals = b.Args.Count == fn.InParams.Count;
-                for (int i = 0; formals && i < b.Args.Count; i++)
-                    formals = b.Args[i] is IdentifierExpr id && id.Decl == fn.InParams[i];
-                if (formals && b.Fun is MapSelect && b.Args.Count == 2) k = 1;
-                else if (formals && b.Fun is MapStore && b.Args.Count == 3) k = 2;
+                Terms = terms;
+                Const = c;
             }
-            if (k == 0 && fn.Body != null &&
-                (fn.InParams.Any(IsMap) || fn.OutParams[0].TypedIdent.Type.IsMap))
-                k = 3;
-            funcKind[fn] = k;
-            return k;
+
+            public static Form Of(BigInteger c) => new Form(none, c);
+            public static Form OfAtom(int atom) => new Form(new[] { (atom, BigInteger.One) }, BigInteger.Zero);
+            public bool IsConst => Terms.Length == 0;
+            public string Key => key ??= string.Join(",", Terms.Select(t => t.Atom + "*" + t.Coef)) + "+" + Const;
+
+            public static Form Combine(Form x, Form y, int sign)
+            {
+                var d = new SortedDictionary<int, BigInteger>();
+                foreach (var t in x.Terms) d[t.Atom] = t.Coef;
+                foreach (var t in y.Terms) d[t.Atom] = (d.TryGetValue(t.Atom, out var c) ? c : BigInteger.Zero) + sign * t.Coef;
+                return new Form(d.Where(kv => !kv.Value.IsZero).Select(kv => (kv.Key, kv.Value)).ToArray(), x.Const + sign * y.Const);
+            }
+
+            public Form Scale(BigInteger k)
+            {
+                if (k.IsZero) return Of(BigInteger.Zero);
+                return new Form(Terms.Select(t => (t.Atom, t.Coef * k)).ToArray(), Const * k);
+            }
         }
 
-        private int expandDepth;
+        private Form Fresh() => Form.OfAtom(--fresh);
 
-        private Expr Expand(Function fn, IList<Expr> args)
+        private int Intern(string key)
         {
-            if (expandDepth > 32) throw new SliceGiveUp("function expansion too deep");
-            var map = new Dictionary<Variable, Expr>();
-            for (int i = 0; i < fn.InParams.Count; i++) map[fn.InParams[i]] = args[i];
-            expandDepth++;
-            try
+            if (!atoms.TryGetValue(key, out var id)) atoms[key] = id = atoms.Count;
+            return id;
+        }
+
+        private int VarId(Variable v)
+        {
+            if (!varIds.TryGetValue(v, out var id)) varIds[v] = id = varIds.Count;
+            return id;
+        }
+
+        // the value of e in frame f as a Form
+        private Form FormOf(Expr e, Frame f, int depth)
+        {
+            if (depth > MaxDepth) return Fresh();
+            switch (e)
             {
-                return Substituter.Apply(Substituter.SubstitutionFromDictionary(map), fn.Body);
+                case LiteralExpr lit:
+                    return lit.isBigNum ? Form.Of(lit.asBigNum.ToBigInteger) : Form.OfAtom(Intern("l" + lit));
+                case IdentifierExpr id:
+                    return id.Decl == null || id.Decl is BoundVariable ? Fresh() : FormOfVar(id.Decl, f, depth + 1);
+                case NAryExpr n:
+                    if (f.ExprForms.TryGetValue(n, out var cached)) return cached;
+                    var r = FormOfApp(n, f, depth + 1);
+                    f.ExprForms[n] = r;
+                    return r;
+                default:
+                    return Fresh();
             }
-            finally
+        }
+
+        private Form FormOfVar(Variable v, Frame f, int depth)
+        {
+            if (f.Forms.TryGetValue(v, out var cached)) return cached;
+            Form r;
+            var next = Resolve(v, f);
+            if (next != null) r = FormOf(next.E, next.F, depth);
+            else if (v is Constant c && constValue.TryGetValue(c, out var value)) r = Form.Of(value);
+            else r = Form.OfAtom(Intern("v" + f.Id + "." + VarId(v)));
+            f.Forms[v] = r;
+            return r;
+        }
+
+        private Form FormOfApp(NAryExpr n, Frame f, int depth)
+        {
+            if (n.Fun is FunctionCall && Expand(n) is Expr body) return FormOf(body, f, depth);
+            if (n.Fun is BinaryOperator b && n.Args.Count == 2)
             {
-                expandDepth--;
+                switch (b.Op)
+                {
+                    case BinaryOperator.Opcode.Add:
+                        return Form.Combine(FormOf(n.Args[0], f, depth), FormOf(n.Args[1], f, depth), 1);
+                    case BinaryOperator.Opcode.Sub:
+                        return Form.Combine(FormOf(n.Args[0], f, depth), FormOf(n.Args[1], f, depth), -1);
+                    case BinaryOperator.Opcode.Mul:
+                        var x = FormOf(n.Args[0], f, depth);
+                        var y = FormOf(n.Args[1], f, depth);
+                        if (x.IsConst) return y.Scale(x.Const);
+                        if (y.IsConst) return x.Scale(y.Const);
+                        return Form.OfAtom(Intern("*(" + x.Key + ";" + y.Key + ")"));
+                }
             }
+            if (n.Fun is UnaryOperator u && u.Op == UnaryOperator.Opcode.Neg) return FormOf(n.Args[0], f, depth).Scale(-1);
+            if (n.Fun is MapSelect sel && sel.Arity == 1 && n.Args.Count == 2)
+            {
+                var m = MapKey(n.Args[0], f);
+                return m == null ? Fresh() : Form.OfAtom(Intern("[" + m + "](" + FormOf(n.Args[1], f, depth).Key + ")"));
+            }
+            // any other operation gives equal values for equal arguments (maps by the variable that holds them)
+            if (n.Type == null) return Fresh();
+            var sb = new StringBuilder(n.Fun.FunctionName).Append(':').Append(n.Type).Append('(');
+            foreach (var arg in n.Args)
+            {
+                if (arg.Type == null) return Fresh();
+                if (arg.Type.IsMap)
+                {
+                    var m = MapKey(arg, f);
+                    if (m == null) return Fresh();
+                    sb.Append(m);
+                }
+                else sb.Append(FormOf(arg, f, depth).Key);
+                sb.Append(';');
+            }
+            return Form.OfAtom(Intern(sb.Append(')').ToString()));
+        }
+
+        // The variable a map value is held in, after copies, or null.
+        private string MapKey(Expr map, Frame f)
+        {
+            for (int i = 0; i < MaxDepth; i++)
+            {
+                if (!(map is IdentifierExpr id) || id.Decl == null || id.Decl is BoundVariable) return null;
+                var next = Resolve(id.Decl, f);
+                if (next == null || !(next.E is IdentifierExpr)) return "m" + f.Id + "." + VarId(id.Decl);
+                map = next.E;
+                f = next.F;
+            }
+            return null;
+        }
+
+        private static ulong[] Lookup(Variable v, Frame f)
+        {
+            if (v == null || v is BoundVariable) return null;
+            if (f.Env.TryGetValue(v, out var t)) return t;
+            f.Env[v] = null; // an input of the path: a parameter of main, a havocked value, a constant
+            return null;
         }
 
         private sealed class IdCollector : ReadOnlyVisitor
         {
             public readonly List<Variable> Vars = new List<Variable>();
             public bool BoundToo;
+            public bool HasCode;
 
             public override Expr VisitIdentifierExpr(IdentifierExpr node)
             {
                 if (node.Decl != null && (BoundToo || !(node.Decl is BoundVariable))) Vars.Add(node.Decl);
                 return base.VisitIdentifierExpr(node);
             }
-        }
 
-        // quantifiers, lambdas and the like: depends on everything mentioned
-        private ulong[] FreeVariables(Expr e, Frame f)
-        {
-            var c = new IdCollector();
-            c.VisitExpr(e);
-            ulong[] t = null;
-            foreach (var v in c.Vars) t = TaintSet.Union(t, Lookup(v, f));
-            return t;
+            // its local variables are not values of the path
+            public override Expr VisitCodeExpr(CodeExpr node)
+            {
+                HasCode = true;
+                return node;
+            }
         }
 
         private static bool Mentions(Expr e, Variable v)
         {
             var c = new IdCollector { BoundToo = true };
             c.VisitExpr(e);
-            return c.Vars.Contains(v);
+            return c.Vars.Contains(v) || c.HasCode;
         }
-
-        #endregion
-
-        #region Model values
-
-        // The value the model gives an integer expression of this procedure instance.
-        private bool ModelValue(Expr e, Frame f, out BigInteger value)
-        {
-            value = default;
-            if (e is LiteralExpr lit && lit.isBigNum)
-            {
-                value = lit.asBigNum.ToBigInteger;
-                return true;
-            }
-            return ModelString(e, f, out var text) && BigInteger.TryParse(text, out value);
-        }
-
-        private bool ModelString(Expr e, Frame f, out string value)
-        {
-            if (e is LiteralExpr lit)
-            {
-                value = lit.ToString();
-                return true;
-            }
-
-            var key = e.ToString();
-            if (f.ModelCache == null) f.ModelCache = new Dictionary<string, string>();
-            if (f.ModelCache.TryGetValue(key, out value)) return value != null;
-            value = null;
-            try
-            {
-                if (f.Subst == null) BuildSubstitution(f);
-                var t = si.prover.Context.BoogieExprTranslator.Translate(e);
-                if (!MentionsUnmapped(t, f.Unmapped))
-                {
-                    var inst = substVisitor.Mutate(t, f.Subst);
-                    ModelQueries++;
-                    var r = si.prover.Evaluate(inst).GetAwaiter().GetResult();
-                    value = r?.ToString();
-                }
-            }
-            catch (Exception ex) when (!(ex is SliceGiveUp))
-            {
-                value = null;
-            }
-            if (value == null) ModelFailures++;
-            f.ModelCache[key] = value;
-            return value != null;
-        }
-
-        // Boogie builds a procedure instance by renaming the variables of the procedure's VC to fresh ones,
-        // numbered in sequence (interface variables first, then the others), and keeps only the interface
-        // ones. The interface variables are bound at the call site; the others are found by number in the
-        // instance's VC.
-        private readonly Dictionary<StratifiedVC, (VCExprSubstitution, HashSet<VCExprVar>)> substitutions =
-            new Dictionary<StratifiedVC, (VCExprSubstitution, HashSet<VCExprVar>)>();
-
-        private const string FreshPrefix = "SIV@";
-
-        private static bool FreshNumber(VCExprVar v, out long n)
-        {
-            n = 0;
-            return v.Name.StartsWith(FreshPrefix) && long.TryParse(v.Name.Substring(FreshPrefix.Length), out n);
-        }
-
-        private void BuildSubstitution(Frame f)
-        {
-            if (substitutions.TryGetValue(f.Svc, out var cached))
-            {
-                f.Subst = cached.Item1;
-                f.Unmapped = cached.Item2;
-                return;
-            }
-
-            var info = f.Svc.info;
-            var own = f.Svc.interfaceExprVars;
-            var dict = new Dictionary<VCExprVar, VCExpr>();
-            var unmapped = new HashSet<VCExprVar>(info.privateExprVars);
-            for (int i = 0; i < info.interfaceExprVars.Count; i++)
-                dict[info.interfaceExprVars[i]] = f.Via != null ? f.Via.interfaceExprs[i] : own[i];
-
-            if (own.Count > 0 && FreshNumber(own[0], out var first) && FreshNumber(own[own.Count - 1], out var last) &&
-                last == first + own.Count - 1)
-            {
-                long lo = last + 1, hi = lo + info.privateExprVars.Count;
-                var found = new Dictionary<long, VCExprVar>();
-                var seen = new HashSet<VCExpr>(ReferenceEqualityComparer.Instance);
-                var work = new Stack<VCExpr>();
-                work.Push(f.Svc.vcexpr);
-                while (work.Count > 0)
-                {
-                    var t = work.Pop();
-                    if (!seen.Add(t)) continue;
-                    if (t is VCExprVar v)
-                    {
-                        if (FreshNumber(v, out var n) && n >= lo && n < hi) found[n] = v;
-                    }
-                    else if (t is VCExprNAry nary)
-                    {
-                        for (int i = 0; i < nary.Arity; i++) work.Push(nary[i]);
-                    }
-                    else if (t is VCExprLet let)
-                    {
-                        foreach (var b in let) work.Push(b.E);
-                        work.Push(let.Body);
-                    }
-                    else if (t is VCExprQuantifier q)
-                        work.Push(q.Body);
-                }
-
-                for (int i = 0; i < info.privateExprVars.Count; i++)
-                {
-                    if (!found.TryGetValue(lo + i, out var v)) continue;
-                    dict[info.privateExprVars[i]] = v;
-                    unmapped.Remove(info.privateExprVars[i]);
-                }
-            }
-
-            f.Unmapped = unmapped;
-            f.Subst = new VCExprSubstitution(dict, new Dictionary<TypeVariable, Microsoft.Boogie.Type>());
-            substitutions[f.Svc] = (f.Subst, f.Unmapped);
-        }
-
-        private static bool MentionsUnmapped(VCExpr e, HashSet<VCExprVar> unmapped)
-        {
-            if (unmapped.Count == 0) return false;
-            var work = new Stack<VCExpr>();
-            work.Push(e);
-            int budget = 10000;
-            while (work.Count > 0)
-            {
-                if (--budget < 0) return true;
-                var t = work.Pop();
-                if (t is VCExprVar v)
-                {
-                    if (unmapped.Contains(v)) return true;
-                }
-                else if (t is VCExprNAry n)
-                {
-                    for (int i = 0; i < n.Arity; i++) work.Push(n[i]);
-                }
-                else if (!(t is VCExprLiteral))
-                    return true; // binders: not expected in an address
-            }
-            return false;
-        }
-
-        #endregion
     }
 
     // Sets of open calls as immutable bit sets; null is the empty set.
@@ -931,53 +786,6 @@ namespace CoreLib
         }
     }
 
-    // Taint of a map: the cells that differ from the rest, and the taint of every other cell.
-    internal sealed class MapTaint
-    {
-        public static readonly MapTaint Clean =
-            new MapTaint(ImmutableDictionary<BigInteger, ulong[]>.Empty, null, null);
-
-        private readonly ImmutableDictionary<BigInteger, ulong[]> cells;
-        private readonly ulong[] rest;
-        public readonly ulong[] Any; // a superset of the taint of every cell
-        public ulong[] Rest => rest;
-        public IEnumerable<BigInteger> Cells => cells.Keys;
-
-        private MapTaint(ImmutableDictionary<BigInteger, ulong[]> cells, ulong[] rest, ulong[] any)
-        {
-            this.cells = cells;
-            this.rest = rest;
-            Any = any;
-        }
-
-        public static MapTaint All(ulong[] t)
-        {
-            return t == null ? Clean : new MapTaint(ImmutableDictionary<BigInteger, ulong[]>.Empty, t, t);
-        }
-
-        public ulong[] Get(BigInteger addr)
-        {
-            return cells.TryGetValue(addr, out var t) ? t : rest;
-        }
-
-        // a write to a known cell replaces what the cell held
-        public MapTaint Set(BigInteger addr, ulong[] t)
-        {
-            var c = t == rest ? cells.Remove(addr) : cells.SetItem(addr, t);
-            if (c.IsEmpty && rest == null) return Clean;
-            return new MapTaint(c, rest, TaintSet.Union(Any, t));
-        }
-
-        // a write to an unknown cell may have reached any cell
-        public MapTaint Weak(ulong[] t)
-        {
-            if (t == null) return this;
-            var c = cells;
-            foreach (var kv in cells) c = c.SetItem(kv.Key, TaintSet.Union(kv.Value, t));
-            return new MapTaint(c, TaintSet.Union(rest, t), TaintSet.Union(Any, t));
-        }
-    }
-
     // Procedures that have a returning execution from every state that satisfies their preconditions.
     // Leaving a call to one of them open cannot hide a path that the callee would have blocked.
     //
@@ -985,13 +793,24 @@ namespace CoreLib
     // havocs and calls to accepted procedures, and every branch has a way out for every case (a successor
     // without a condition, or one that starts with "assume c" next to one that starts with "assume !c").
     // Rejected: any other assume, recursion (so also the procedures that loop extraction makes), loops,
-    // postconditions, where clauses.
+    // postconditions, and where clauses, which Boogie turns into assumes: those of the procedure's
+    // parameters and locals (assumed in its body), of the out-parameters of the procedures it calls (assumed
+    // at the call), and of any global (assumed at the entry of every implementation; then nothing is
+    // accepted).
     //
-    // Preconditions are returned with the procedure; the slicer checks them at each call it leaves open.
+    // Preconditions are not checked here: at a call left open they are on the caller's path (see TraceSlicer).
+    // Inside an accepted procedure, a call is accepted only if the callee's preconditions are preconditions of
+    // the procedure itself.
     internal static class ReturningProcedures
     {
-        public static Dictionary<string, List<Expr>> Compute(Program program)
+        public static HashSet<string> Compute(Program program)
         {
+            if (program.GlobalVariables.Any(g => g.TypedIdent.WhereExpr != null)) return new HashSet<string>();
+            // A call with a wildcard argument assumes the callee's preconditions about some value, not about
+            // the argument the callee receives.
+            var wildcardCallees = new HashSet<string>(program.Implementations.SelectMany(i => i.Blocks)
+                .SelectMany(b => b.Cmds.OfType<CallCmd>()).Where(c => c.Ins.Any(x => x == null)).Select(c => c.callee));
+
             var impls = new Dictionary<string, Implementation>();
             foreach (var impl in program.Implementations) impls[impl.Name] = impl;
             var memo = new Dictionary<string, bool>();
@@ -1000,7 +819,7 @@ namespace CoreLib
             bool Returns(string name)
             {
                 if (memo.TryGetValue(name, out var known)) return known;
-                if (!impls.TryGetValue(name, out var impl)) return false;
+                if (!impls.TryGetValue(name, out var impl) || wildcardCallees.Contains(name)) return false;
                 if (!visiting.Add(name)) return false; // recursion
                 var ok = Check(impl);
                 visiting.Remove(name);
@@ -1010,8 +829,10 @@ namespace CoreLib
 
             bool Check(Implementation impl)
             {
-                if (impl.Proc.Ensures.Any(e => !EnsuresOk(e, true))) return false;
-                if (impl.InParams.Concat(impl.OutParams).Concat(impl.LocVars).Any(v => v.TypedIdent.WhereExpr != null))
+                if (impl.Proc.Ensures.Any(e => !EnsuresOk(e, impl.Proc, true))) return false;
+                // the where clauses of parameters are on the procedure's formals, not on the implementation's
+                if (impl.Proc.InParams.Concat(impl.Proc.OutParams).Concat(impl.InParams).Concat(impl.OutParams)
+                        .Concat(impl.LocVars).Any(v => v.TypedIdent.WhereExpr != null))
                     return false;
                 if (!Acyclic(impl)) return false;
 
@@ -1066,21 +887,17 @@ namespace CoreLib
                         if (cc.Proc.Name.StartsWith(StratifiedVerificationConditionGeneratorBase.recordProcName))
                             return true; // records a value for the trace
                         if (!PreconditionsCarryOver(cc.Proc, caller.Proc)) return false;
+                        if (cc.Proc.OutParams.Any(v => v.TypedIdent.WhereExpr != null)) return false; // assumed at the call
                         return impls.ContainsKey(cc.Proc.Name)
                             ? Returns(cc.Proc.Name)
-                            : cc.Proc.Ensures.All(e => EnsuresOk(e, false));
+                            : cc.Proc.Ensures.All(e => EnsuresOk(e, cc.Proc, false));
                     default:
                         return false;
                 }
             }
 
             foreach (var name in impls.Keys.ToList()) Returns(name);
-            var ret = new Dictionary<string, List<Expr>>();
-            foreach (var kv in memo)
-            {
-                if (kv.Value) ret[kv.Key] = Preconditions(impls[kv.Key].Proc);
-            }
-            return ret;
+            return new HashSet<string>(memo.Where(kv => kv.Value).Select(kv => kv.Key));
         }
 
         public static List<Expr> Preconditions(Procedure proc)
@@ -1093,29 +910,39 @@ namespace CoreLib
             return e is LiteralExpr l && l.IsTrue;
         }
 
-        // The postcondition stratified inlining adds to every procedure with a body is not a constraint.
-        private static bool EnsuresOk(Ensures e, bool hasBody)
+        // The postcondition stratified inlining adds to every procedure with a body is not a constraint: the
+        // application of the procedure's summary predicate, named after the procedure.
+        private static bool EnsuresOk(Ensures e, Procedure proc, bool hasBody)
         {
             if (IsTrue(e.Condition)) return true;
-            return hasBody && e.Free && e.Attributes.FindBoolAttribute("si_fcall");
+            return hasBody && e.Free && e.Attributes.FindBoolAttribute("si_fcall") &&
+                   e.Condition is NAryExpr n && n.Fun is FunctionCall fc && fc.FunctionName == proc.Name;
         }
 
-        // A call inside an accepted procedure cannot be checked against a model. It is accepted when each
-        // precondition of the callee is a precondition of the caller over globals the caller never changes.
+        // A call inside an accepted procedure is accepted when each precondition of the callee is a
+        // precondition of the caller over globals the caller never changes. Both have to mention globals only:
+        // then equal text means the same expression (a formal of the caller can have a global's name).
         private static bool PreconditionsCarryOver(Procedure callee, Procedure caller)
         {
             var conditions = Preconditions(callee);
             if (conditions.Count == 0) return true;
-            var have = new HashSet<string>(Preconditions(caller).Select(e => e.ToString()));
+            var have = new HashSet<string>(Preconditions(caller).Where(OverGlobals).Select(e => e.ToString()));
             var modified = new HashSet<Variable>(caller.Modifies.Select(m => m.Decl));
             foreach (var cond in conditions)
             {
-                if (!have.Contains(cond.ToString())) return false;
+                if (!OverGlobals(cond) || !have.Contains(cond.ToString())) return false;
                 var vars = new VariableCollector();
                 vars.VisitExpr(cond);
-                if (vars.usedVars.Any(v => !(v is GlobalVariable) || modified.Contains(v))) return false;
+                if (vars.usedVars.Any(v => modified.Contains(v))) return false;
             }
             return true;
+        }
+
+        private static bool OverGlobals(Expr e)
+        {
+            var vars = new VariableCollector();
+            vars.VisitExpr(e);
+            return vars.usedVars.All(v => v is GlobalVariable);
         }
 
         private static bool Complementary(List<Expr> guards)
