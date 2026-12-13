@@ -140,7 +140,7 @@ namespace CoreLib
 
             forceInlineProcs = new HashSet<string>();
 
-            // The slicer reads the trace from the block variables and values from the model.
+            // The slicer reads the trace from the block variables.
             if (BoogieVerify.options.PathSlicing && BoogieUtil.BoogieOptions.SIBoolControlVC &&
                 BoogieUtil.BoogieOptions.UseProverEvaluate)
             {
@@ -486,14 +486,17 @@ namespace CoreLib
             if (slicer != null && slicer.Runs > 0 && StratifiedInliningVerbose > 0)
             {
                 Console.WriteLine(
-                    "Path slicing: {0} counterexamples, {1} of {2} open calls left open, {3} accepted without inlining, {4:F1} s",
+                    "Path slicing: {0} counterexamples, {1} of {2} open calls left open, {3} depended on no open call, {4:F1} s",
                     slicer.Runs, slicer.OpenDropped, slicer.OpenSeen, slicer.Confirmed, slicer.Time.Elapsed.TotalSeconds);
                 if (StratifiedInliningVerbose > 1)
                 {
                     Console.WriteLine("Path slicing: left open: {0}", string.Join(", ",
                         slicer.DroppedByCallee.OrderByDescending(kv => kv.Value).Take(8).Select(kv => kv.Key + " x" + kv.Value)));
-                    Console.WriteLine("Path slicing: {0} model values read ({1} not available), gave up {2} times",
-                        slicer.ModelQueries, slicer.ModelFailures, slicer.GaveUp);
+                    Console.WriteLine(
+                        "Path slicing: kept {0} open calls whose callee might not return and {1} that a condition depends on ({2} only through quantified conditions), gave up {3} times",
+                        slicer.KeptMayNotReturn, slicer.KeptCondition, slicer.KeptOnlyQuantified, slicer.GaveUp);
+                    Console.WriteLine("Path slicing: {0} map reads, {1} found the write to their address, {2} stopped after too many writes",
+                        slicer.Reads, slicer.ReadsByAddress, slicer.ReadsTooLong);
                     foreach (var kv in slicer.GaveUpWhy.OrderByDescending(kv => kv.Value).Take(5))
                         Console.WriteLine("Path slicing: gave up x{0}: {1}", kv.Value, kv.Key);
                 }
@@ -972,7 +975,8 @@ namespace CoreLib
             var cex = NewTrace(mainVC, absyList, model);
 
             // Path slicing: keep only the open calls the counterexample depends on. If there is none, the
-            // counterexample stands as it is.
+            // counterexample stands as it is. As elsewhere in Corral, a counterexample is taken whether the solver
+            // answered "sat" or "unknown".
             var slicing = si.slicer != null && !si.sliceClaimed && sliceOverQuery && cex != null &&
                           callSitesToExpand != null;
             if (slicing && callSitesToExpand.Count > 0)
