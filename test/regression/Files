@@ -70,6 +70,8 @@ pathslicing\memset_bug.bpl b
 pathslicing\memset_ok.bpl c
 pathslicing\pending_bug.bpl b
 pathslicing\pending_ok.bpl c
+pathslicing\record_ensures_ok.bpl c
+pathslicing\record_requires_ok.bpl c
 pathslicing\requires2_ok.bpl c
 pathslicing\requires_bug.bpl b
 pathslicing\requires_ok.bpl c

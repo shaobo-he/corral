@@ -813,6 +813,7 @@ namespace CoreLib
 
             var impls = new Dictionary<string, Implementation>();
             foreach (var impl in program.Implementations) impls[impl.Name] = impl;
+            var functions = new HashSet<string>(program.Functions.Select(f => f.Name));
             var memo = new Dictionary<string, bool>();
             var visiting = new HashSet<string>();
 
@@ -884,7 +885,7 @@ namespace CoreLib
                         return IsTrue(a.Expr);
                     case CallCmd cc:
                         if (cc.Proc == null || cc.IsAsync) return false;
-                        if (cc.Proc.Name.StartsWith(StratifiedVerificationConditionGeneratorBase.recordProcName))
+                        if (IsRecord(cc.Proc, impls.ContainsKey(cc.Proc.Name), functions))
                             return true; // records a value for the trace
                         if (!PreconditionsCarryOver(cc.Proc, caller.Proc)) return false;
                         if (cc.Proc.OutParams.Any(v => v.TypedIdent.WhereExpr != null)) return false; // assumed at the call
@@ -908,6 +909,26 @@ namespace CoreLib
         private static bool IsTrue(Expr e)
         {
             return e is LiteralExpr l && l.IsTrue;
+        }
+
+        // A procedure that only records a value for the trace: it has the name Corral looks for and nothing
+        // that changes or restricts the state. One with a body, a result, a modifies clause or a condition
+        // is a procedure like any other. `functions` are the names of the functions the program declares.
+        private static bool IsRecord(Procedure proc, bool hasBody, HashSet<string> functions)
+        {
+            return proc.Name.StartsWith(StratifiedVerificationConditionGeneratorBase.recordProcName) && !hasBody &&
+                   proc.OutParams.Count == 0 && proc.Modifies.Count == 0 && Preconditions(proc).Count == 0 &&
+                   proc.Ensures.All(e => IsTrue(e.Condition) || IsRecordedValue(e, proc, functions)) &&
+                   proc.InParams.All(v => v.TypedIdent.WhereExpr == null);
+        }
+
+        // The postcondition stratified inlining adds to a record procedure is not a constraint: the
+        // application of a function it makes for the purpose, named after the procedure. A function of that
+        // name that the program declares is another one.
+        private static bool IsRecordedValue(Ensures e, Procedure proc, HashSet<string> functions)
+        {
+            return e.Free && e.Condition is NAryExpr n && n.Fun is FunctionCall fc && fc.FunctionName == proc.Name &&
+                   !functions.Contains(proc.Name);
         }
 
         // The postcondition stratified inlining adds to every procedure with a body is not a constraint: the

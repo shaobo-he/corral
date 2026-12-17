@@ -170,7 +170,7 @@ error if the path turns out not to be an execution.
 
 ## Regressions
 
-The tests live in `test/regression` (84 cases listed in `Files`; each line is a
+The tests live in `test/regression` (86 cases listed in `Files`; each line is a
 `.bpl` path plus the expected outcome, `b` for buggy or `c` for correct). Run
 them all with:
 
