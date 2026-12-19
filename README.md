@@ -124,6 +124,9 @@ Run `corral` with no arguments for the same list.
 | `/recursionBound:n` | Recursion depth bound (default 1) |
 | `/trackAllVars` | Track all shared variables |
 | `/track:str` | Track shared variable `str` from the start; can be repeated |
+| `/pathSlicing` | Inline a call only when the counterexample depends on what it returns — see the note below |
+| `/pathSlicingCheck` | `/pathSlicing`, and check each counterexample it accepts (for testing) |
+| `/outlineDivMod` | Move the assignments that use `div` or `mod` into procedures |
 | `/useArrayTheory` | Use *extensional* arrays — see the note below |
 | `/useProverEvaluate` | Use prover evaluate mode |
 | `/timeLimit:n` | Z3 timeout in seconds |
@@ -145,9 +148,29 @@ setting: the default (flag absent) still adds
 only suppresses that, leaving Z3's extensional arrays in place. The flag is
 still accepted and parsed; it just no longer switches array theory on.
 
+**`/pathSlicing`.** Stratified inlining asks the solver for a counterexample in which
+the calls that are not inlined yet may return anything, and then inlines every such
+call on that counterexample. With `/pathSlicing`, Corral first follows the
+counterexample and works out which of those calls it depends on: the ones whose
+results reach a condition of the path (a branch it takes, an assumption, the failing
+assertion), and the ones that may not return. Values in the solver's model are not
+used. A read from a map goes back through the path's writes to that map: a write to
+the same address gives the value read, a write to a different address is skipped, and
+any other write counts with its address and value. Addresses are compared as sums of
+values and a constant, using the path's definitions. Only the calls found are inlined.
+If there is none, the counterexample is reported as it is; as elsewhere in Corral,
+it is taken whether the solver answered "sat" or "unknown". The other calls are left
+as calls, also in the reported trace. `/outlineDivMod` turns `x := e` into a call
+when `e` uses `div` or `mod`, so that these expressions get the same treatment;
+assignments with the same `e` up to the names of its local variables share one
+procedure, and an `e` without variables is left alone. `/pathSlicingCheck` is for
+testing `/pathSlicing`: when a counterexample is accepted with calls left out, the
+search goes on without slicing, kept to that path, and Corral fails with an internal
+error if the path turns out not to be an execution.
+
 ## Regressions
 
-The tests live in `test/regression` (54 cases listed in `Files`; each line is a
+The tests live in `test/regression` (102 cases listed in `Files`; each line is a
 `.bpl` path plus the expected outcome, `b` for buggy or `c` for correct). Run
 them all with:
 
