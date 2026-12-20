@@ -127,6 +127,7 @@ Run `corral` with no arguments for the same list.
 | `/pathSlicing` | Inline a call only when the counterexample depends on what it returns — see the note below |
 | `/pathSlicingCheck` | `/pathSlicing`, and check each counterexample it accepts (for testing) |
 | `/outlineDivMod` | Move the assignments that use `div` or `mod` into procedures |
+| `/outlineDivMod:byValue` | `/outlineDivMod`, and an inlined one is a function of its arguments whose results are checked on numbers — see the note below |
 | `/useArrayTheory` | Use *extensional* arrays — see the note below |
 | `/useProverEvaluate` | Use prover evaluate mode |
 | `/timeLimit:n` | Z3 timeout in seconds |
@@ -167,6 +168,18 @@ procedure, and an `e` without variables is left alone. `/pathSlicingCheck` is fo
 testing `/pathSlicing`: when a counterexample is accepted with calls left out, the
 search goes on without slicing, kept to that path, and Corral fails with an internal
 error if the path turns out not to be an execution.
+
+**`/outlineDivMod:byValue`.** A query with many `div` and `mod` operations can take the
+solver very long, although a counterexample needs only one value for each expression.
+With this option, inlining a call made by `/outlineDivMod` puts `x == F(v1, ..., vn)`
+into the query instead of `x == e`, where `F` is a function the solver knows nothing
+about. A counterexample is taken only if every such call on its path has the value of
+`e` at its arguments; Corral computes that value itself. Where a value is wrong, the
+true one is added as a fact about `F` and the query is asked again. A call gets `e`
+itself once it has had a wrong value in as many counterexamples as `e` has `div` and
+`mod` operations, so every query ends as it would without the option. An expression
+with one such operation is inlined as without the option. Like `/pathSlicing`, the
+option has an effect only with `/useProverEvaluate`.
 
 ## Regressions
 

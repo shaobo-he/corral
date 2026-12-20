@@ -114,6 +114,13 @@ namespace CoreLib
         internal bool sliceClaimed;
         internal List<VCExpr> slicePin; // the blocks of the accepted path, to be asserted
 
+        // /outlineDivMod:byValue (OutlinedValues)
+        internal readonly OutlinedValues values;
+        // which blocks the solver's model takes, as far as they have been asked for
+        private readonly Dictionary<VCExpr, bool> taken = new Dictionary<VCExpr, bool>();
+        // the procedure whose formula the queries are about: where the path of a model starts
+        private StratifiedVC valuesRoot;
+
         public HashSet<string> GetCallTree()
         {
             return CallTree;
@@ -146,6 +153,12 @@ namespace CoreLib
             {
                 slicer = new TraceSlicer(this, program);
                 sliceCheck = BoogieVerify.options.PathSlicingCheck;
+            }
+
+            if (BoogieVerify.options.DivModByValue && BoogieUtil.BoogieOptions.SIBoolControlVC &&
+                BoogieUtil.BoogieOptions.UseProverEvaluate)
+            {
+                values = new OutlinedValues(this, program);
             }
         }
 
@@ -203,6 +216,7 @@ namespace CoreLib
         {
             stats.stacksize++;
             prover.Push();
+            if (values != null) values.Pushed();
         }
 
         /* for measuring Z3 stack */
@@ -210,7 +224,30 @@ namespace CoreLib
         {
             stats.stacksize--;
             prover.Pop();
+            if (values != null) values.Popped();
+        }
 
+        internal void PushScope()
+        {
+            Push();
+        }
+
+        internal void PopScope()
+        {
+            Pop();
+        }
+
+        // whether the solver's model goes on to `succ`, a successor of a block on its path
+        internal bool Taken(StratifiedVC svc, Block succ)
+        {
+            var v = svc.blockToControlVar[succ];
+            bool t;
+            if (!taken.TryGetValue(v, out t))
+            {
+                t = (bool)prover.Evaluate(v).GetAwaiter().GetResult();
+                taken[v] = t;
+            }
+            return t;
         }
 
         // Whether the Inconclusive returned by the last Fwd meant "the recursion
@@ -368,6 +405,7 @@ namespace CoreLib
             startTime = DateTime.UtcNow;
             sliceClaimed = false;
             slicePin = null;
+            if (values != null) values.Active = true;
             await Task.CompletedTask;
 
             procsHitRecBound = new HashSet<string>();
@@ -386,6 +424,7 @@ namespace CoreLib
 
             StratifiedVC svc = new StratifiedVC(implName2StratifiedInliningInfo[impl.Name], implementations);
             mainVC = svc;
+            valuesRoot = svc;
             HashSet<StratifiedCallSite> openCallSites = new HashSet<StratifiedCallSite>(svc.CallSites);
             prover.Assert(svc.vcexpr, true);
 
@@ -470,9 +509,13 @@ namespace CoreLib
             }
 
             Pop();
+            if (values != null) values.Active = false;
 
             if (StratifiedInliningVerbose > 1)
                 stats.print();
+
+            if (values != null && values.Calls > 0 && StratifiedInliningVerbose > 0)
+                values.Report("search");
 
             if (sliceClaimed)
             {
@@ -540,6 +583,10 @@ namespace CoreLib
             else
                 toassert = prover.VCExprGen.Implies(scs.callSiteExpr, prover.VCExprGen.And(
                 svc.vcexpr, AttachByEquality(scs, svc)));
+
+            // /outlineDivMod:byValue: an outlined expression goes in as a function of its arguments
+            if (values != null)
+                toassert = values.Inline(scs, svc, toassert) ?? toassert;
 
             prover.LogComment("Inlining " + scs.callSite.calleeName + " from " + (parent.ContainsKey(scs) ? attachedVC[parent[scs]].info.Implementation.Name : "main"));
 
@@ -609,6 +656,13 @@ namespace CoreLib
 
         private Outcome CheckVC(ProverInterface.ErrorHandler reporter)
         {
+            if (values != null && valuesRoot != null && values.Any) return values.Check(reporter, valuesRoot);
+            return CheckOnce(reporter);
+        }
+
+        internal Outcome CheckOnce(ProverInterface.ErrorHandler reporter)
+        {
+            taken.Clear();
             stats.calls++;
             var stopwatch = Stopwatch.StartNew();
             var (solverOutcome, _) = prover.CheckAssumptions(new List<VCExpr>(), reporter, CancellationToken.None).GetAwaiter().GetResult();
@@ -628,9 +682,11 @@ namespace CoreLib
                     return tt;
                 });
 
+            if (values != null) values.Active = values.Refining = true;
             Push();
 
             StratifiedVC svc = getSVC(impl.Name);
+            valuesRoot = svc;
             HashSet<StratifiedCallSite> openCallSites = new HashSet<StratifiedCallSite>(svc.CallSites);
             prover.Assert(svc.vcexpr, true);
 
@@ -698,6 +754,9 @@ namespace CoreLib
             refineReporter = null;
 
             Pop();
+            if (values != null) values.Active = values.Refining = false;
+            if (values != null && values.Calls > 0 && StratifiedInliningVerbose > 0)
+                values.Report("refinement");
 
             return Outcome.Correct;
         }
@@ -837,7 +896,7 @@ namespace CoreLib
                     if (inlined) continue;
                 }
 
-                if (o == Outcome.Errors && slicing && sliceCheck)
+                if (o == Outcome.Errors && slicing && sliceCheck && !(values != null && values.Unsettled))
                 {
                     refineChecked++;
                     if (RuledOutWithAllInlined(assumptions))
@@ -1054,7 +1113,7 @@ namespace CoreLib
                 Block next = null;
                 foreach (var succ in gc.LabelTargets)
                 {
-                    var succtaken = (bool)svc.info.vcgen.prover.Evaluate(svc.blockToControlVar[succ]).GetAwaiter().GetResult();
+                    var succtaken = si.Taken(svc, succ);
                     if (succtaken)
                     {
                         next = succ;
@@ -1069,6 +1128,22 @@ namespace CoreLib
             // fake assert
             ret.Add(new AssertCmd(Token.NoToken, Expr.True));
 
+            return ret;
+        }
+
+        // the blocks of a callee without branches, followed by a fake assert
+        private static List<Absy> StraightTrace(StratifiedVC svc)
+        {
+            var ret = new List<Absy>();
+            var block = svc.info.Implementation.Blocks[0];
+            while (true)
+            {
+                ret.Add(block);
+                var gc = block.TransferCmd as GotoCmd;
+                if (gc == null || gc.LabelTargets.Count != 1 || ret.Contains(gc.LabelTargets[0])) break;
+                block = gc.LabelTargets[0];
+            }
+            ret.Add(new AssertCmd(Token.NoToken, Expr.True));
             return ret;
         }
 
@@ -1102,7 +1177,11 @@ namespace CoreLib
                         }
                         else
                         {
-                            List<Absy> calleeAbsyList = GetAbsyTrace(si.attachedVC[scs], null);
+                            // an outlined expression is one path, and its block variables may not be in
+                            // the solver (/outlineDivMod:byValue)
+                            List<Absy> calleeAbsyList = si.values != null && si.values.Handles(scs)
+                                ? StraightTrace(si.attachedVC[scs])
+                                : GetAbsyTrace(si.attachedVC[scs], null);
                             var calleeCounterexample = NewTrace(si.attachedVC[scs], calleeAbsyList, model);
                             calleeCounterexamples[new TraceLocation(trace.Count - 1, scs.callSite.numInstr)] =
                             new CalleeCounterexampleInfo(calleeCounterexample, new List<object>());

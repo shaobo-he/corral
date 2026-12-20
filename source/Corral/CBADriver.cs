@@ -276,6 +276,7 @@ namespace cba
             {
                 options.PathSlicing = config.pathSlicing;
                 options.PathSlicingCheck = config.pathSlicingCheck;
+                options.DivModByValue = config.divModByValue;
             }
         }
 

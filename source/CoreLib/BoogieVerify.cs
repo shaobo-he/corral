@@ -790,6 +790,7 @@ namespace cba.Util
         // Path slicing in stratified inlining (see TraceSlicer), and its check
         public bool PathSlicing;
         public bool PathSlicingCheck;
+        public bool DivModByValue;
 
         // Extended API
         public Dictionary<string, int> extraRecBound;
@@ -821,6 +822,7 @@ namespace cba.Util
             ret.ModelViewFile = ModelViewFile;
             ret.PathSlicing = PathSlicing;
             ret.PathSlicingCheck = PathSlicingCheck;
+            ret.DivModByValue = DivModByValue;
             ret.extraRecBound = new Dictionary<string, int>(extraRecBound);
 
             return ret;
