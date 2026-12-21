@@ -170,16 +170,19 @@ search goes on without slicing, kept to that path, and Corral fails with an inte
 error if the path turns out not to be an execution.
 
 **`/outlineDivMod:byValue`.** A query with many `div` and `mod` operations can take the
-solver very long, although a counterexample needs only one value for each expression.
-With this option, inlining a call made by `/outlineDivMod` puts `x == F(v1, ..., vn)`
-into the query instead of `x == e`, where `F` is a function the solver knows nothing
-about. A counterexample is taken only if every such call on its path has the value of
-`e` at its arguments; Corral computes that value itself. Where a value is wrong, the
-true one is added as a fact about `F` and the query is asked again. A call gets `e`
-itself once it has had a wrong value in as many counterexamples as `e` has `div` and
-`mod` operations, so every query ends as it would without the option. An expression
-with one such operation is inlined as without the option. Like `/pathSlicing`, the
-option has an effect only with `/useProverEvaluate`.
+solver very long, although a counterexample needs only one value for each expression,
+and a proof often needs none. With this option, inlining a call made by
+`/outlineDivMod` puts `x == F(v1, ..., vn)` into the query instead of `x == e`, where
+`F` is a function the solver knows nothing about. The values matter only where Corral
+checks a counterexample with all variables, to tell a true bug from a false one. There
+it computes the value of `e` itself. Where a value is wrong, the true one is added as a
+fact about `F`, and the query is asked again with the arguments up to that call kept.
+If that leaves no counterexample, other arguments are tried. A call gets `e` itself
+once that has happened to it as many times as `e` has `div` and `mod` operations. If
+the counterexample turns out to be false, the expressions whose values were corrected
+are in every later query. An expression with one such operation is inlined as without
+the option. Like `/pathSlicing`, the option has an effect only with
+`/useProverEvaluate`.
 
 ## Regressions
 

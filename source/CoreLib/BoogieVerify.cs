@@ -791,6 +791,8 @@ namespace cba.Util
         public bool PathSlicing;
         public bool PathSlicingCheck;
         public bool DivModByValue;
+        // with DivModByValue: compare the values of a counterexample with the real ones (the check of a path)
+        public bool DivModCheckValues;
 
         // Extended API
         public Dictionary<string, int> extraRecBound;
@@ -823,6 +825,7 @@ namespace cba.Util
             ret.PathSlicing = PathSlicing;
             ret.PathSlicingCheck = PathSlicingCheck;
             ret.DivModByValue = DivModByValue;
+            ret.DivModCheckValues = DivModCheckValues;
             ret.extraRecBound = new Dictionary<string, int>(extraRecBound);
 
             return ret;

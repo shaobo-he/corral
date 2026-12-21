@@ -158,7 +158,7 @@ namespace CoreLib
             if (BoogieVerify.options.DivModByValue && BoogieUtil.BoogieOptions.SIBoolControlVC &&
                 BoogieUtil.BoogieOptions.UseProverEvaluate)
             {
-                values = new OutlinedValues(this, program);
+                values = new OutlinedValues(this, program) { Checking = BoogieVerify.options.DivModCheckValues };
             }
         }
 
@@ -509,7 +509,11 @@ namespace CoreLib
             }
 
             Pop();
-            if (values != null) values.Active = false;
+            if (values != null)
+            {
+                values.Active = false;
+                values.Finish(outcome == Outcome.Errors);
+            }
 
             if (StratifiedInliningVerbose > 1)
                 stats.print();
@@ -656,7 +660,7 @@ namespace CoreLib
 
         private Outcome CheckVC(ProverInterface.ErrorHandler reporter)
         {
-            if (values != null && valuesRoot != null && values.Any) return values.Check(reporter, valuesRoot);
+            if (values != null && values.Checking && valuesRoot != null && values.Any) return values.Check(reporter, valuesRoot);
             return CheckOnce(reporter);
         }
 
@@ -682,7 +686,14 @@ namespace CoreLib
                     return tt;
                 });
 
-            if (values != null) values.Active = values.Refining = true;
+            // the values are not checked here: a counterexample that is not ruled out only makes the caller track
+            // more variables
+            var checking = values != null && values.Checking;
+            if (values != null)
+            {
+                values.Active = true;
+                values.Checking = false;
+            }
             Push();
 
             StratifiedVC svc = getSVC(impl.Name);
@@ -754,7 +765,11 @@ namespace CoreLib
             refineReporter = null;
 
             Pop();
-            if (values != null) values.Active = values.Refining = false;
+            if (values != null)
+            {
+                values.Active = false;
+                values.Checking = checking;
+            }
             if (values != null && values.Calls > 0 && StratifiedInliningVerbose > 0)
                 values.Report("refinement");
 
@@ -896,7 +911,7 @@ namespace CoreLib
                     if (inlined) continue;
                 }
 
-                if (o == Outcome.Errors && slicing && sliceCheck && !(values != null && values.Unsettled))
+                if (o == Outcome.Errors && slicing && sliceCheck)
                 {
                     refineChecked++;
                     if (RuledOutWithAllInlined(assumptions))
@@ -979,6 +994,9 @@ namespace CoreLib
         public List<StratifiedCallSite> callSitesToExpand;
         List<Tuple<int, int>> orderedStateIds;
 
+        // /outlineDivMod:byValue: while hold is set, no counterexample is reported
+        public bool hold;
+
         public StratifiedInliningErrorReporter(VerifierCallback callback, StratifiedInlining si, StratifiedVC mainVC)
             : base(BoogieUtil.BoogieOptions)
         {
@@ -1058,7 +1076,7 @@ namespace CoreLib
                 else if (callSitesToExpand.Count == 0)
                 {
                     sliceAccepted = true;
-                    if (!refinement) callback.OnCounterexample(cex, null);
+                    if (!refinement) Report(cex);
                     ttime += (DateTime.Now - start);
                     return;
                 }
@@ -1072,10 +1090,15 @@ namespace CoreLib
             if (cex != null && (reportTrace ||
                 (reportTraceIfNothingToExpand && callSitesToExpand.Count == 0)))
             {
-                callback.OnCounterexample(cex, null);
+                Report(cex);
                 //this.PrintModel(model);
             }
             ttime += (DateTime.Now - start);
+        }
+
+        private void Report(Counterexample cex)
+        {
+            if (!hold) callback.OnCounterexample(cex, null);
         }
 
         // returns a list of blocks followed by a fake assert

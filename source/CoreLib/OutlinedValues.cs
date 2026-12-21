@@ -24,31 +24,34 @@ namespace CoreLib
     //
     //     x == F.k(v1, ..., vn)
     //
-    // into the query instead, F.k a function the solver knows nothing about. Every query is then weaker
-    // than with e, so "no counterexample" answers stand. A counterexample is taken only if, at every such
-    // call on its path, the value it has for x is the value of e at its values for v1..vn; e is evaluated
-    // here, on numbers. Where a value differs:
+    // into the query instead, F.k a function the solver knows nothing about: equal arguments give equal
+    // results, and nothing more is known. The copies of $outlined.k that Corral makes for a counterexample's
+    // path share F.k. Every query is then weaker than with e, so "no counterexample" answers stand, and a
+    // counterexample found with F.k is only a potential one, as one found with some variables untracked.
     //
-    //   1. the true value at those arguments is added as a fact,  F.k(c1, ..., cn) == c,  which holds in
-    //      every execution;
-    //   2. a call gets e itself, as without the option, once it has had a wrong value in as many
-    //      counterexamples as e has div and mod operations: a value costs the solver one equation, e costs
-    //      it that many operations;
-    //   3. if no call got e, the query is asked once with the arguments of the calls on the path, up to and
-    //      including the first one with a wrong value, kept as they are: is there a counterexample that
-    //      starts the same way? Its answer is treated like any other, except that "no" only means: ask
-    //      again without the arguments kept.
+    // The values of F.k matter only where Corral checks such a counterexample with all variables, to tell
+    // a true bug from a false one. There a counterexample that still needs open calls is handed on as it
+    // is, and those calls are inlined whatever the values of F.k on its path. Otherwise it is taken only
+    // if, at every such call on its path, the value it has for x is the value of e at its values for
+    // v1..vn; e is evaluated here, on numbers. Where values differ:
     //
-    // Every counterexample with a wrong value counts against a call in step 2, so the loop ends. An
-    // expression with a single div or mod operation is not handled this way at all: its call is inlined as
-    // without the option. Operations are counted as the solver meets them: one that occurs several times
+    //   1. the real ones are added as facts, F.k(c1, ..., cn) == c, which hold in every execution;
+    //   2. the query is asked again with the arguments of the calls on the path, up to and including the
+    //      first one with a wrong value, kept as they are. That call is then right, and later ones are
+    //      corrected the same way, so this goes down the path;
+    //   3. if no counterexample is left, that is because of the arguments kept or because there is none.
+    //      The arguments are free again, and the query is asked again, for a counterexample with others.
+    //      This counts against the call corrected last. Once that has happened to a call as many times as e
+    //      has div and mod operations, the call gets e itself, as without the option: a value costs the
+    //      solver one equation, e costs it that many operations.
+    //
+    // Each round of step 2 keeps one more call, and the count of step 3 is bounded, so this ends. If the
+    // path is then ruled out, the procedures that had a value corrected have e in every query from then on:
+    // the next search cannot find the path again, whether or not more variables are tracked.
+    //
+    // An expression with a single div or mod operation is not handled this way at all: its call is inlined
+    // as without the option. Operations are counted as the solver meets them: one that occurs several times
     // on the same arguments once, and at an if-then-else those of the condition and of one branch.
-    //
-    // The queries of FindLeastToVerify differ in step 3. Each asks whether a set of tracked variables rules
-    // a path out, and a "no" that is not needed only makes the caller track more variables. With some
-    // variables untracked the arguments of a call are often free, and step 3 would then correct one value
-    // after another. So there, if no call got e, the query is asked again, until a call that already had a
-    // value corrected is the first wrong one again; then the answer is "no" (see Refining).
     //
     // This is done for an expression over integer and Boolean parameters that can be evaluated: arithmetic,
     // comparisons, if-then-else, and functions that have a body or are div, mod or rem.
@@ -60,6 +63,7 @@ namespace CoreLib
             public List<Variable> Params;
             public Expr Value;
             public Function Fn;
+            public string Base; // the name of the procedure Corral copied it from, if it is a copy
             public int Size; // the div, mod and rem operations of Value, see Operations
         }
 
@@ -72,7 +76,7 @@ namespace CoreLib
             public VCExpr Body; // the callee's formula under the call's guard
             public bool Real;   // Body is in the solver
             public int Depth;   // solver depth at which the call was inlined
-            public int Wrong;   // counterexamples in which it had a wrong value
+            public int Failed;  // times no counterexample was left with its corrected value and the arguments kept
         }
 
         // a call on the path of the model being read
@@ -90,7 +94,7 @@ namespace CoreLib
         {
             public VCExpr What;
             public int Depth;
-            public Call Of; // the call whose body this is, or null for a fact
+            public Call Of; // the call whose body this is
         }
 
         private readonly StratifiedInlining si;
@@ -100,20 +104,25 @@ namespace CoreLib
         private readonly int globals;
         private int depth;
 
-        // set while the forward search runs
+        // set while the search runs
         public bool Active;
+        // whether the values of a counterexample are compared with the real ones (the check of a path)
+        public bool Checking;
 
-        // Set while FindLeastToVerify runs. A query there asks whether the tracked variables rule a path
-        // out, and "no" only makes the caller track more variables. So a counterexample with a wrong value
-        // gets its real values (and a call its expression, by the count) and the query is asked again,
-        // until a call whose value was corrected is wrong again without any call getting its expression:
-        // its arguments are not fixed by the tracked variables, and the answer is "no".
-        public bool Refining;
-        // whether the last answer was such a "no", which comes with no counterexample
-        public bool Unsettled;
+        // the procedures that have their expression in every query, from the check of a path that needed it
+        private static readonly HashSet<string> needExpression = new HashSet<string>();
+        private static bool newExpressions;
+
+        // whether a procedure has been added to them since the last call
+        public static bool TakeNewExpressions()
+        {
+            var r = newExpressions;
+            newExpressions = false;
+            return r;
+        }
 
         // for the statistics line
-        public int Calls, Facts, Rejected, Retries, RetriesFailed, Bodies, LeftUnsettled;
+        public int Calls, Passed, Rejected, Bodies;
         public readonly System.Diagnostics.Stopwatch Time = new System.Diagnostics.Stopwatch();
 
         private ProverInterface prover { get { return si.prover; } }
@@ -124,10 +133,15 @@ namespace CoreLib
             this.si = si;
             globals = program.GlobalVariables.Count();
             var bodies = new HashSet<string>(program.Implementations.Select(i => i.Name));
+            var shared = new Dictionary<string, Function>();
             foreach (var impl in program.Implementations)
             {
                 var kind = Recognise(impl, bodies);
-                if (kind != null) kinds[impl.Name] = kind;
+                if (kind == null) continue;
+                kinds[impl.Name] = kind;
+                Function fn;
+                if (shared.TryGetValue(kind.Base, out fn) && Same(fn, kind.Fn)) kind.Fn = fn;
+                else shared[kind.Base] = kind.Fn;
             }
         }
 
@@ -135,10 +149,9 @@ namespace CoreLib
         public void Report(string what)
         {
             Console.WriteLine(
-                "Div/mod by value ({0}): {1} calls stood as functions, {2} counterexamples had a wrong value, {3} values added, {4} of {5} retries with the same arguments found none, {6} calls given their expression, {7:F1} s{8}",
-                what, Calls, Rejected, Facts, RetriesFailed, Retries, Bodies, Time.Elapsed.TotalSeconds,
-                LeftUnsettled > 0 ? string.Format(", {0} queries answered without settling the values", LeftUnsettled) : "");
-            Calls = Rejected = Facts = Retries = RetriesFailed = Bodies = LeftUnsettled = 0;
+                "Div/mod by value ({0}): {1} calls stood as functions, {2} counterexamples with a wrong value handed on for their open calls, {3} rejected, {4} calls given their expression, {5:F1} s",
+                what, Calls, Passed, Rejected, Bodies, Time.Elapsed.TotalSeconds);
+            Calls = Passed = Rejected = Bodies = 0;
             Time.Reset();
         }
 
@@ -177,11 +190,13 @@ namespace CoreLib
                 new TypedIdent(Token.NoToken, "a" + i, p.TypedIdent.Type), true)).ToList();
             var res = new Formal(Token.NoToken,
                 new TypedIdent(Token.NoToken, "r", impl.OutParams[0].TypedIdent.Type), false);
+            var name = System.Text.RegularExpressions.Regex.Replace(impl.Name, @"(_trace_\d+)+$", "");
             return new Kind
             {
                 Params = impl.InParams.ToList(),
                 Value = value,
-                Fn = new Function(Token.NoToken, impl.Name + ".value", ins, res),
+                Base = name,
+                Fn = new Function(Token.NoToken, name + ".value", ins, res),
                 Size = Math.Max(1, Operations(value, new Dictionary<Variable, string>()).Count)
             };
         }
@@ -232,6 +247,15 @@ namespace CoreLib
             var nary = e as NAryExpr;
             if (nary == null) return e.ToString();
             return nary.Fun.FunctionName + "(" + string.Join(",", nary.Args.Select(a => Text(a, actuals))) + ")";
+        }
+
+        // whether two functions take and give the same types
+        private static bool Same(Function f, Function g)
+        {
+            if (f.InParams.Count != g.InParams.Count) return false;
+            for (int i = 0; i < f.InParams.Count; i++)
+                if (!f.InParams[i].TypedIdent.Type.Equals(g.InParams[i].TypedIdent.Type)) return false;
+            return f.OutParams[0].TypedIdent.Type.Equals(g.OutParams[0].TypedIdent.Type);
         }
 
         private static bool Plain(Variable v)
@@ -390,7 +414,7 @@ namespace CoreLib
             Kind kind;
             if (!Active || !kinds.TryGetValue(callee.info.Implementation.Name, out kind)) return null;
             // one operation: a value would cost the solver as much as the expression does
-            if (kind.Size < 2) return null;
+            if (kind.Size < 2 || needExpression.Contains(kind.Base)) return null;
             int n = kind.Params.Count;
             if (scs.interfaceExprs.Count != globals + n + 1) return null;
             var call = new Call
@@ -528,74 +552,83 @@ namespace CoreLib
         *               The check               *
         ****************************************/
 
+        // the kinds that had a value corrected in this check
+        private readonly HashSet<string> corrected = new HashSet<string>();
+
+        // At the end of the check of a path. A path that is not an execution must not come back, and the
+        // facts are gone after the check, so the kinds that were corrected have their expression from now on.
+        public void Finish(bool execution)
+        {
+            if (execution) return;
+            foreach (var k in corrected)
+                if (needExpression.Add(k)) newExpressions = true;
+        }
+
         // The answer to the query in the solver, a counterexample being one whose values are the real ones.
+        // Where values are wrong, the real ones are added as facts, F(args) = value, and the query is asked
+        // again with the arguments of the calls up to the first wrong one kept as they are. That call is then
+        // right, so this goes down the path. If no counterexample is left, the arguments are free again, and
+        // that call gets its expression once this has happened to it as often as the expression has operations.
         public Outcome Check(ProverInterface.ErrorHandler reporter, StratifiedVC root)
         {
             var handler = new Handler(this, reporter, root);
-            bool keeping = false; // the arguments of a path's first calls are asserted, one level up
-            var corrected = new HashSet<Call>(); // Refining: the calls that were the first wrong one
-            Unsettled = false;
+            HashSet<Call> kept = null; // the calls whose arguments are asserted, one level up
+            Call last = null;          // the one that was wrong last
             while (true)
             {
                 handler.Path = null;
                 var outcome = si.CheckOnce(handler);
                 var path = handler.Path;
-                if (keeping)
+                var taken = outcome != Outcome.Errors || path == null;
+                Seen first = taken ? null : path.First(s => s.Wrong);
+                // it cannot be corrected: its value could not be read, or it was corrected with these arguments
+                var give = !taken && (first.Real == null || (kept != null && kept.Contains(first.Call)));
+                if (kept != null && (taken || give))
                 {
                     si.PopScope();
-                    keeping = false;
+                    kept = null;
                     if (outcome == Outcome.Correct)
                     {
-                        // no counterexample starts this way
-                        RetriesFailed++;
+                        if (++last.Failed >= last.Kind.Size) GiveExpression(last);
                         continue;
                     }
                 }
-                if (outcome != Outcome.Errors || path == null) return outcome;
+                if (taken) return outcome;
 
-                Time.Start();
                 Rejected++;
                 foreach (var s in path)
                 {
                     if (!s.Wrong || s.Real == null) continue;
-                    Facts++;
+                    corrected.Add(s.Call.Kind.Base);
                     Keep(gen.Eq(gen.Function(s.Call.Kind.Fn, s.Args.Select(Literal).ToList()), Literal(s.Real)), null);
                 }
-                // the first one: the arguments of the later ones come from its value
-                int at = path.FindIndex(s => s.Wrong);
-                var first = path[at];
-                // step 2: every call with a wrong value counts this counterexample
-                bool gave = false;
+                if (give)
+                {
+                    GiveExpression(first.Call);
+                    continue;
+                }
+                if (kept == null)
+                {
+                    si.PushScope();
+                    kept = new HashSet<Call>();
+                }
                 foreach (var s in path)
                 {
-                    if (!s.Wrong || s.Call.Real) continue;
-                    if (s.Real != null && ++s.Call.Wrong < s.Call.Kind.Size) continue;
-                    GiveBody(s.Call);
-                    gave = true;
-                }
-                if (Refining && !gave)
-                {
-                    Time.Stop();
-                    if (corrected.Add(first.Call)) continue;
-                    LeftUnsettled++;
-                    Unsettled = true;
-                    return Outcome.Errors;
-                }
-                if (!gave)
-                {
-                    // step 3
-                    Retries++;
-                    si.PushScope();
-                    keeping = true;
-                    for (int i = 0; i <= at; i++)
-                    for (int j = 0; j < path[i].Args.Count; j++)
+                    if (kept.Add(s.Call))
                     {
-                        if (path[i].Args[j] != null)
-                            prover.Assert(gen.Eq(path[i].Call.Args[j], Literal(path[i].Args[j])), true);
+                        for (int j = 0; j < s.Args.Count; j++)
+                            if (s.Args[j] != null) prover.Assert(gen.Eq(s.Call.Args[j], Literal(s.Args[j])), true);
                     }
+                    if (s == first) break;
                 }
-                Time.Stop();
+                last = first.Call;
             }
+        }
+
+        private void GiveExpression(Call call)
+        {
+            GiveBody(call);
+            if (needExpression.Add(call.Kind.Base)) newExpressions = true;
         }
 
         private sealed class Handler : ProverInterface.ErrorHandler
@@ -604,7 +637,8 @@ namespace CoreLib
             private readonly ProverInterface.ErrorHandler inner;
             private readonly StratifiedVC root;
 
-            // the calls on the path of a model with a wrong result; null if the model was passed on
+            // the calls on the path of a counterexample that was about to be taken and has a wrong value;
+            // null if the model was handed on
             public List<Seen> Path;
 
             public Handler(OutlinedValues owner, ProverInterface.ErrorHandler inner, StratifiedVC root)
@@ -631,6 +665,29 @@ namespace CoreLib
                     }
                     if (path.Any(s => s.Wrong))
                     {
+                        // An overapproximate query: the counterexample may still need open calls. Then it is
+                        // handed on, whatever its values, and the search inlines them.
+                        var r = inner as StratifiedInliningErrorReporter;
+                        if (r != null && r.sliceOverQuery)
+                        {
+                            r.hold = true;
+                            try
+                            {
+                                inner.OnModel(labels, model, proverOutcome);
+                            }
+                            finally
+                            {
+                                r.hold = false;
+                            }
+                            if (!r.sliceAccepted && r.callSitesToExpand != null && r.callSitesToExpand.Count > 0)
+                            {
+                                owner.Passed++;
+                                return;
+                            }
+                            // it would be taken as it is
+                            r.sliceAccepted = false;
+                            r.callSitesToExpand = new List<StratifiedCallSite>();
+                        }
                         Path = path;
                         return;
                     }

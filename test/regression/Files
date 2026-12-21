@@ -110,6 +110,8 @@ divmodvalues\choice_bug.bpl b
 divmodvalues\choice_ok.bpl c
 divmodvalues\global_bug.bpl b
 divmodvalues\global_ok.bpl c
+divmodvalues\guess_bug.bpl b
+divmodvalues\guess_ok.bpl c
 divmodvalues\loop_bug.bpl b
 divmodvalues\loop_ok.bpl c
 divmodvalues\mask_bug.bpl b

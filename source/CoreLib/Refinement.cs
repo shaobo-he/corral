@@ -147,7 +147,10 @@ namespace cba
 
                 boolVars = BoogieVerify.FindLeastToVerify(faProgProg, boolVars);
                 // Debug.Assert(boolVars.Count > 0);
-                if (boolVars.Count == 0)
+                // /outlineDivMod:byValue: the check of the path may have ruled it out with the expression of an
+                // outlined procedure, which every query has from then on
+                var expressions = CoreLib.OutlinedValues.TakeNewExpressions();
+                if (boolVars.Count == 0 && !expressions)
                     throw new InternalError("Refinement unable to make progress");
 
                 refinementState.trackedTokens.UnionWith(fabs.getTokens(boolVars));
