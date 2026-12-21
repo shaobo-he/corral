@@ -127,6 +127,13 @@ namespace cba
         {
             var startTime = DateTime.Now;
 
+            // /outlineDivMod:byValue: the check of the path may have ruled it out with the expression of an
+            // outlined procedure, which every query has from then on. The path cannot come back then, even if
+            // no more variables are tracked.
+            var expressions = CoreLib.OutlinedValues.TakeNewExpressions();
+            if (expressions && initialTrackedTokens.Count == initialTrackedTokensUpperBound.Count)
+                return;
+
             if (VariableSlicing.EncounteredParallelAssignment)
             {
                 // TODO: Fix! Currently, FullVariableAbstraction cannot
@@ -147,9 +154,6 @@ namespace cba
 
                 boolVars = BoogieVerify.FindLeastToVerify(faProgProg, boolVars);
                 // Debug.Assert(boolVars.Count > 0);
-                // /outlineDivMod:byValue: the check of the path may have ruled it out with the expression of an
-                // outlined procedure, which every query has from then on
-                var expressions = CoreLib.OutlinedValues.TakeNewExpressions();
                 if (boolVars.Count == 0 && !expressions)
                     throw new InternalError("Refinement unable to make progress");
 
@@ -168,7 +172,7 @@ namespace cba
             if (useHierarchicalSearch)
             {
                 var ec = refinementLoop(initialTrackedTokens, initialTrackedTokensUpperBound);
-                if (ec.Count <= refinementState.trackedTokens.Count)
+                if (ec.Count <= refinementState.trackedTokens.Count && !expressions)
                 {
                     var vp2t = new VariableSlicePass(refinementState.getVars());
                     var lowerProgt = vp2t.run(program);
