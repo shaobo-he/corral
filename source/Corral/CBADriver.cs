@@ -276,7 +276,11 @@ namespace cba
             {
                 options.PathSlicing = config.pathSlicing;
                 options.PathSlicingCheck = config.pathSlicingCheck;
+                options.DivModByValue = config.divModByValue;
             }
+            // the values of the outlined expressions are compared with the real ones only where a counterexample
+            // is checked with all variables
+            pathVerifyOptions.DivModCheckValues = config.divModByValue;
         }
 
         public static void beginPathVerification(bool needPath)

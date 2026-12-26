@@ -127,6 +127,7 @@ Run `corral` with no arguments for the same list.
 | `/pathSlicing` | Inline a call only when the counterexample depends on what it returns — see the note below |
 | `/pathSlicingCheck` | `/pathSlicing`, and check each counterexample it accepts (for testing) |
 | `/outlineDivMod` | Move the assignments that use `div` or `mod` into procedures |
+| `/outlineDivMod:byValue` | `/outlineDivMod`, and an inlined one is a function of its arguments whose results are checked on numbers — see the note below |
 | `/useArrayTheory` | Use *extensional* arrays — see the note below |
 | `/useProverEvaluate` | Use prover evaluate mode |
 | `/timeLimit:n` | Z3 timeout in seconds |
@@ -167,6 +168,21 @@ procedure, and an `e` without variables is left alone. `/pathSlicingCheck` is fo
 testing `/pathSlicing`: when a counterexample is accepted with calls left out, the
 search goes on without slicing, kept to that path, and Corral fails with an internal
 error if the path turns out not to be an execution.
+
+**`/outlineDivMod:byValue`.** A query with many `div` and `mod` operations can take the
+solver very long, although a counterexample needs only one value for each expression,
+and a proof often needs none. With this option, inlining a call made by
+`/outlineDivMod` puts `x == F(v1, ..., vn)` into the query instead of `x == e`, where
+`F` is a function the solver knows nothing about. The values matter only where Corral
+checks a counterexample with all variables, to tell a true bug from a false one. There
+it computes the value of `e` itself. Where a value is wrong, the true one is added as a
+fact about `F`, and the query is asked again with the arguments up to that call kept.
+If that leaves no counterexample, other arguments are tried. A call gets `e` itself
+once that has happened to it as many times as `e` has `div` and `mod` operations. If
+the counterexample turns out to be false, the expressions whose values were corrected
+are in every later query. An expression with one such operation is inlined as without
+the option. Like `/pathSlicing`, the option has an effect only with
+`/useProverEvaluate`.
 
 ## Regressions
 
